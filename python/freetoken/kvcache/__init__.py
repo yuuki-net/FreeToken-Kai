@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Protocol, Sequence
 
 from freetoken.utils import Registry
 
@@ -89,7 +89,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
     secondary tier -- window pool, index slab, state rings -- are derived here or inside
     the pool). Single factory entry for all pool families, DSV4 included."""
     from .dsv4.v4_cost_model import _dsv4_pool_sizes
-    from .hybrid_swa_pool import _naive_swa_num_tokens, _swa_paged_num_tokens
+    from .hybrid_swa_pool import _naive_swa_num_tokens, _swa_paged_num_tokens, state_num_rows
     from .dsv4.v4_pool import DSV4PagedKVCache
 
     model_config = config.model_config
@@ -124,6 +124,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         return pool
 
     num_swa_tokens = None
+    num_state_rows: tuple[int, ...] = ()
     # Both the naive and radix SWA paths share the global-paged swa pool; radix sizes it by
     # ratio (cross-request reuse), naive by concurrency x window.
     if model_config.has_swa_attention:
@@ -132,6 +133,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
             if config.cache_type == "swa_radix"
             else _naive_swa_num_tokens(config)
         )
+        num_state_rows = state_num_rows(config, num_swa_tokens)
     from .kv_quant import resolve as _resolve_kv_quant
 
     return create_kvcache_pool(
@@ -145,6 +147,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         kv_quant=_resolve_kv_quant(getattr(config, "kv_cache_dtype", None)),
         num_speculative_tokens=getattr(config, "decode_rows_per_req", 1) - 1,
         kv_format=getattr(config, "kv_format", NONE),
+        num_state_rows=num_state_rows,
     )
 
 
@@ -159,6 +162,7 @@ def create_kvcache_pool(
     kv_quant=None,
     num_speculative_tokens: int = 0,
     kv_format: KVFormat = NONE,
+    num_state_rows: Sequence[int] = (),
 ) -> BaseKVCachePool:
     if kv_quant is not None:
         # Refuse at startup rather than serve a pool whose secondary tiers (sparse index
@@ -197,12 +201,12 @@ def create_kvcache_pool(
 
     # the pools validate global layer ids against the model depth; the MTP draft head (spec
     # decoding) is one more full-attention layer numbered num_layers
-    num_layers = model_config.num_layers
+    num_layers = getattr(model_config, "kv_layer_count", None) or model_config.num_layers
     mtp_layer = getattr(model_config, "mtp_layer_id", None)
     if mtp_layer is not None and mtp_layer >= num_layers:
         num_layers = mtp_layer + 1
     if model_config.has_swa_attention:
-        from .hybrid_swa_pool import HybridSWAKVCache
+        from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
 
         return HybridSWAKVCache(
             groups=model_config.kv_cache_group_specs(),
@@ -214,6 +218,8 @@ def create_kvcache_pool(
             dtype=dtype,
             kv_quant=kv_quant,
             kv_format=kv_format,
+            window_states=ordered_window_states(model_config),
+            num_state_rows=num_state_rows,
         )
 
     from .mha_pool import MHAKVCache

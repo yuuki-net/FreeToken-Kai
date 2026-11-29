@@ -421,8 +421,11 @@ class OffloadMoELayer(MoELayer):
         # whose GPU transient is a fraction of the chunk's. Measured through the shortcut, the
         # chunk it solved OOM'd on one RTX 3060 with 1.8 GiB free (7,168 tokens at 0.75).
         probing = getattr(cache, "probe_whole_layer", False)
+        # a looped model (upstream's layer_order, Inkling 2) counts its prefill MoE calls in the cache: the two
+        # shortcuts below skip the count, so such a model streams every call
+        shortcuts = not probing and getattr(cache, "layer_order", None) is None
         if (
-            not probing
+            shortcuts
             and PREFILL_SPLIT_MIN_TOKENS <= hidden_states.shape[0] <= prefill_split_max_tokens(cache)
             and not self.apply_router_weight_on_input
             and not cache.is_unpinned_layer(self.layer_id)
@@ -432,13 +435,16 @@ class OffloadMoELayer(MoELayer):
         # the decision is per forward (every layer sees the same row count), so a forward that
         # goes this way never touches the overlap machinery
         if (
-            not probing
+            shortcuts
             and getattr(cache, "cpu_executor", None) is not None
             and 0 < hidden_states.shape[0] <= cpu_prefill_max_tokens()
         ):
             return self._prefill_on_cpu(cache, hidden_states, topk_weights, topk_ids)
+        # a grouped prefill (--pp-prefill-group) fences the copy stream once per group: a second begin
+        # would drop the prefetched buffers and copy layers 0 and 1 again
+        step = cache.prefill_step(self.layer_id, begin=not _prefill_group_continuation())
         if cache.prefill_overlap:
-            views = self._wait_prefill_overlap(cache)
+            views = self._wait_prefill_overlap(cache, step)
             out = self._expert_gemm(
                 cache,
                 hidden_states,
@@ -451,7 +457,7 @@ class OffloadMoELayer(MoELayer):
             )
             # the GEMMs are issued, so the host is free to run the next layer's bounce copy
             cache.finish_prefill_prefetch()
-            cache.release_prefill_layer(self.layer_id)
+            cache.release_prefill_layer(self.layer_id, step)
             return out
         cache.materialize_layer(self.layer_id)
         cache.copy_missing()
@@ -465,7 +471,7 @@ class OffloadMoELayer(MoELayer):
             alphas=cache.alphas_for_layer(self.layer_id),
             is_prefill=True,
         )
-        cache.release_prefill_layer(self.layer_id)
+        cache.release_prefill_layer(self.layer_id, step)
         return out
 
     def _prefill_split(
@@ -561,19 +567,15 @@ class OffloadMoELayer(MoELayer):
             outs.append(executor.decode(self.layer_id, x, w, ids)[:n])
         return outs[0] if len(outs) == 1 else torch.cat(outs)
 
-    def _wait_prefill_overlap(self, cache: OffloadMoeCache) -> tuple[torch.Tensor, ...]:
+    def _wait_prefill_overlap(self, cache: OffloadMoeCache, step: int) -> tuple[torch.Tensor, ...]:
         """Double-buffer choreography for this layer's overlap prefill: kick off the
         next layer's full-layer H2D copy, then return this layer's bank views (in
         bank registration order; buffer position == expert id, so routing ids pass
         through unmapped). The caller runs ``release_prefill_layer`` after its GEMMs.
         """
-        if self.layer_id == 0 and not _prefill_group_continuation():
-            # a grouped prefill (--pp-prefill-group) fences the copy stream once per group: a
-            # second begin would drop the prefetched buffers and copy layers 0 and 1 again
-            cache.begin_prefill()
-        cache.prefetch_prefill_layer(self.layer_id)
-        cache.prefetch_prefill_layer(self.layer_id + 1)
-        return cache.wait_prefill_layer(self.layer_id)
+        cache.prefetch_prefill_layer(self.layer_id, step)
+        cache.prefetch_prefill_layer(cache.next_prefill_layer(step), step + 1)
+        return cache.wait_prefill_layer(self.layer_id, step)
 
     # ------------------------------------------------------------------
     # Kernel dispatch: ``views`` are the bank tensors the movement step produced (in bank registration order) and ``topk_ids`` already index their rows.

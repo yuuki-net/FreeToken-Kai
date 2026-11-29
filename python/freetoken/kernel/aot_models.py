@@ -13,7 +13,7 @@ JIT, which needs nvcc):
 
 - store: ``element_size = num_kv_heads * head_dim * 2`` (bf16 KV row), one per
   paged-KV attention group (kvcache/mha_pool.py, kvcache/hybrid_swa_pool.py).
-  DSV4 writes its MLA latent via torch scatter and contributes nothing.
+  DSV4 writes its KV pools as packed byte rows via the dsv4 pack kernel and contributes nothing.
 - index: ``element_size = hidden_size * 2`` (bf16 embedding row) paired with
   the runtime ``num_splits_for`` rule (layers/embedding.py -> kernel/index.py).
   DSV4 (plain nn.Embedding) and GGUF embeddings (ggml get_rows) bypass it.
@@ -111,6 +111,9 @@ def expert_bank_row_bytes(fmt: str, hidden_size: int, moe_intermediate_size: int
             banks["gate_up_global"] = 2 * I * 4
             banks["down_global"] = H * 4
         return banks
+    if fmt == "mxfp8":
+        # layers/quantization/moe/mxfp8.py: fp8-e4m3 rows + one e8m0 code per 32 inputs
+        return {"gate_up": 2 * I * H, "gate_up_scale": 2 * I * (H // 32), "down": H * I, "down_scale": H * (I // 32)}
     if fmt == "mxfp4_triton":
         # gpt-oss mxfp4 expert banks: transposed split-K blocks/scales + bf16 bias
         return {
@@ -338,14 +341,14 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         # llama.cpp deepseek4 GGUF (unsloth 0731 GGUF; text only)
         arch_aliases=("DeepseekV4GGUFForCausalLM",),
         hidden_size=4096,
-        kv_groups=(),  # MLA latent pool writes via torch scatter, not store_cache
+        kv_groups=(),  # packed byte rows written by the dsv4 pack kernel, not store_cache
         top_k=6,
         moe_intermediate_size=2048,
         expert_formats=("ds_fp4",),
         embed_indexing=False,  # plain nn.Embedding
     ),
     AotModel(
-        # DSV41 pools are packed byte rows written by the dsv41 pack kernel, not store_cache;
+        # DSV41 pools are packed byte rows written by the dsv4 pack kernel, not store_cache;
         # the routed experts share DSV4's ds_fp4 bank layout (hidden 5120, intermediate 2304).
         name="deepseek-ai/DeepSeek-V4.1-Flash",
         architecture="DeepseekV41ForCausalLM",
@@ -397,6 +400,16 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         kv_groups=((2, 128),),  # sliding and full (NoPE) layers share the same geometry
         aliases=("RedHatAI/Muse-Glimmer-30B-NVFP4",),
         arch_aliases=("MuseGlimmerGGUFForCausalLM",),
+    ),
+    AotModel(
+        name="thinkingmachines/Inkling-2-Mini",
+        architecture="Inkling2LoopForConditionalGeneration",
+        hidden_size=2304,
+        kv_groups=((8, 128),),  # sliding and full (NoPE) layers share the same geometry
+        top_k=8,
+        moe_intermediate_size=1152,
+        # NVFP4 layers 0-19, MXFP8 layers 20-23
+        expert_formats=(*_NVFP4_FORMATS, "mxfp8"),
     ),
     AotModel(
         name="ricursiveAI/Ripple-65B-Preview",

@@ -353,17 +353,40 @@ def test_moe_layer_fences_the_copy_stream_once_per_group(monkeypatch):
 
     from tests.models.qwen4_exp.common import fresh_ctx
 
+    from types import MethodType
+
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
     ctx = fresh_ctx()
     calls = []
     cache = SimpleNamespace(
+        layer_order=None,
+        prefill_overlap=True,
+        cpu_executor=None,
         begin_prefill=lambda: calls.append("begin"),
-        prefetch_prefill_layer=lambda i: calls.append(("prefetch", i)),
-        wait_prefill_layer=lambda i: calls.append(("wait", i)) or (),
+        prefetch_prefill_layer=lambda i, step=None: calls.append(("prefetch", i)),
+        next_prefill_layer=lambda step: step + 1,
+        wait_prefill_layer=lambda i, step=None: calls.append(("wait", i)) or (),
+        alphas_for_layer=lambda i: None,
+        finish_prefill_prefetch=lambda: None,
+        release_prefill_layer=lambda i, step=None: None,
     )
+    # upstream #957 moved the begin into the cache's prefill_step: run the real one
+    cache.prefill_step = MethodType(OffloadMoeCache.prefill_step, cache)
     layer = OffloadMoELayer.__new__(OffloadMoELayer)
     layer.layer_id = 0
-    layer._wait_prefill_overlap(cache)
+    layer.num_experts = 16
+    layer.offload_cache = cache
+    monkeypatch.setenv("FREETOKEN_PREFILL_SPLIT", "0")
+    monkeypatch.setenv("FREETOKEN_CPU_PREFILL_MAX_TOKENS", "0")
+    monkeypatch.setattr(layer, "_expert_gemm", lambda *a, **k: None)
+
+    def forward():
+        layer._prefill_routed(torch.zeros(4, 8), torch.zeros(4, 2), torch.zeros(4, 2, dtype=torch.int32))
+
+    forward()
     ctx.prefill_group_continuation = True
-    layer._wait_prefill_overlap(cache)
+    forward()
+    assert calls.count(("wait", 0)) == 2
     assert calls.count("begin") == 1
     assert get_global_ctx() is ctx

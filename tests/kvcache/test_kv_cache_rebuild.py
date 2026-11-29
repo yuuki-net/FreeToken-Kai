@@ -153,7 +153,7 @@ def _factory_config(specs, *, swa: bool = False):
     from types import SimpleNamespace
 
     return SimpleNamespace(
-        kv_cache_group_specs=lambda: specs, num_layers=3, num_kv_heads=2, head_dim=64,
+        kv_cache_group_specs=lambda: specs, num_layers=3, kv_layer_count=3, num_kv_heads=2, head_dim=64, window_states=(),
         has_swa_attention=swa, has_linear_attention=False, model_is_mrope=False,
     )
 
@@ -235,6 +235,7 @@ def _swa_config(cache_type: str):
         model_config=SimpleNamespace(
             kv_cache_group_specs=lambda: groups,
             swa_attention_group=lambda: groups[1],
+            window_states=(),
         ),
     )
 
@@ -309,7 +310,7 @@ def test_dsv4_rebuild_from_config_builds_the_pool_sizes_and_attaches_the_table()
     P, mrr = 128, 1
     args = DeepseekV4Args(
         n_layers=4, compress_ratios=(0, 4, 128, 4), max_seq_len=512,
-        head_dim=64, index_head_dim=32, window_size=P,
+        head_dim=128, index_head_dim=32, window_size=P,
     )
     config = SimpleNamespace(
         max_seq_len=512, page_size=P, max_running_req=mrr, cache_type="swa_radix",

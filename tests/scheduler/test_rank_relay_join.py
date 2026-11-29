@@ -30,6 +30,7 @@ def _config(tmp: str, rank: int, broadcast: str) -> SimpleNamespace:
         zmq_detokenizer_addr=f"ipc://{tmp}/detok",
         backend_create_detokenizer_link=True,
         zmq_scheduler_broadcast_addr=f"ipc://{tmp}/{broadcast}",
+        distributed_timeout=60.0,
     )
 
 
@@ -46,7 +47,8 @@ def _worker(rank: int, tmp: str, scenario: str) -> None:
 
     broadcast = "broadcast"
     if scenario == "no-join":
-        SchedulerIOMixin._join_rank_relay = lambda self, tp_info: None  # the relay before the fix
+        # the relay before the fix: no join here, and rank 0 below sends past upstream's wait as well
+        SchedulerIOMixin._join_rank_relay = lambda self, tp_info: None
     if scenario == "never-subscribes":
         io_mod._RELAY_JOIN_TIMEOUT_S = 0.5
         if rank == 1:
@@ -62,7 +64,11 @@ def _worker(rank: int, tmp: str, scenario: str) -> None:
         out.close()
         return  # no collective after this: the other rank raised in the same round
     if rank == 0:
-        io._send_into_ranks.put_raw(PAYLOAD)  # the first request, at ready + 0 s
+        if scenario == "no-join":
+            # the bare socket: upstream's put_raw waits for the named subscriptions itself (#951)
+            io._send_into_ranks.socket.send(PAYLOAD)
+        else:
+            io._send_into_ranks.put_raw(PAYLOAD)  # the first request, at ready + 0 s
         io.sync_all_ranks()
         out.write("sent")
     else:
