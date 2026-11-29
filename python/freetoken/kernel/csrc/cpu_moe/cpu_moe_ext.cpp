@@ -204,6 +204,7 @@ struct CpuMoeExecutor {
     active_routes.reserve(static_cast<size_t>(params.max_tokens) * params.top_k);
     active_tokens.reserve(params.max_tokens);
     const size_t max_routes = static_cast<size_t>(params.max_tokens) * params.top_k;
+    route_expert.assign(max_routes, -1);
     expert_routes.reserve(max_routes);
     expert_start.reserve(max_routes + 1);
     expert_slot.assign(num_experts, -1);
@@ -283,7 +284,7 @@ struct CpuMoeExecutor {
       const int64_t r = routes[j];
       const int tok = static_cast<int>(r / top_k);
       const float w_in = apply_on_input ? io_w[r] : 1.0f;
-      f.gate_up(static_cast<int>(t.layer), io_ids[r], tok, i0, i1, io_x + (size_t)tok * H, w_in, g_scratch.data() + (size_t)r * I);
+      f.gate_up(static_cast<int>(t.layer), route_expert[r], tok, i0, i1, io_x + (size_t)tok * H, w_in, g_scratch.data() + (size_t)r * I);
     }
   }
 
@@ -305,8 +306,8 @@ struct CpuMoeExecutor {
     float w_out[kMaxTopK];
     int n = 0;
     for (int k = 0; k < top_k; ++k) {
-      const int e = io_ids[static_cast<size_t>(tok) * top_k + k];
-      if (e < 0 || e >= num_experts) continue;
+      const int e = route_expert[static_cast<size_t>(tok) * top_k + k];
+      if (e < 0) continue;
       const size_t r = (size_t)tok * top_k + k;
       routes[n] = {e, static_cast<int64_t>(r), g_scratch.data() + r * I};
       w_out[n] = apply_on_input ? 1.0f : io_w[r];
@@ -521,10 +522,10 @@ struct CpuMoeExecutor {
   void group_routes_by_expert() {
     int u = 0, most = 0;
     for (const int64_t r : active_routes) {
-      int& s = expert_slot[io_ids[r]];
+      int& s = expert_slot[route_expert[r]];
       if (s < 0) {
         s = u;
-        slot_expert[u] = io_ids[r];
+        slot_expert[u] = route_expert[r];
         slot_count[u++] = 0;
       }
       most = std::max(most, ++slot_count[s]);
@@ -551,7 +552,7 @@ struct CpuMoeExecutor {
     }
     expert_start.push_back(at);
     expert_routes.resize(active_routes.size());
-    for (const int64_t r : active_routes) expert_routes[slot_fill[expert_slot[io_ids[r]]]++] = r;
+    for (const int64_t r : active_routes) expert_routes[slot_fill[expert_slot[route_expert[r]]]++] = r;
     for (int s = 0; s < u; ++s) expert_slot[slot_expert[s]] = -1;
   }
 
@@ -567,7 +568,9 @@ struct CpuMoeExecutor {
       const size_t before = active_routes.size();
       for (int k = 0; k < params.top_k; ++k) {
         const int64_t r = static_cast<int64_t>(tok) * params.top_k + k;
-        if (io_ids[r] >= 0 && io_ids[r] < num_experts) active_routes.push_back(r);
+        const int32_t e = io_ids[r];  // the one read of this route's id
+        route_expert[r] = e >= 0 && e < num_experts ? e : -1;
+        if (route_expert[r] >= 0) active_routes.push_back(r);
       }
       if (active_routes.size() > before)
         active_tokens.push_back(tok);
@@ -690,9 +693,11 @@ struct CpuMoeExecutor {
         if (has_routes(t)) {
           submit(t);
           sync(coord_pinned && spin_wait.load(std::memory_order_relaxed));
+          if (ids_check) recheck_ids(t, true);
         } else {
           // What the pool would write for a task without routes, minus its fork and join.
           std::memset(io_y, 0, sizeof(bf16_t) * t.num_tokens * params.H);
+          if (ids_check) recheck_ids(t, false);
         }
         // Release: the workers' y stores are visible before the GPU sees done.
         gpu_sync->cpu_done();
@@ -722,6 +727,7 @@ struct CpuMoeExecutor {
     // Teardown: complete any in-flight wait so a replay caught mid-shutdown does not stall
     // until the watchdog fires. Runs before the destructor's join() returns, while the doorbell is still alive.
     gpu_sync->cpu_done();
+    if (ids_check) report_ids_check();
   }
 
   // Eager (non-graph) path: run one task to completion on the pool.
@@ -735,6 +741,31 @@ struct CpuMoeExecutor {
     h->exec->submit(h->task);
   }
   static void CUDART_CB sync_cb(void* ud) { reinterpret_cast<CpuMoeExecutor*>(ud)->sync(); }
+
+  // FT_CPU_MOE_IDS_CHECK=1 (Kai, diagnostic): after a task, before the GPU is told it is done, read the IO ids again and
+  // count the tasks where a route's id is not the one submit read. Nothing writes the IO rows in that window, so a
+  // difference is an input copy that became visible after the doorbell. Reports the first few on stderr, and a total
+  // every 50,000 tasks and at teardown. Flag-coordinator path only.
+  void recheck_ids(const MoeTask& t, bool submitted_task) {
+    const int64_t n = static_cast<int64_t>(t.num_tokens) * params.top_k;
+    int64_t changed = 0;
+    for (int64_t r = 0; r < n; ++r) {
+      const int32_t e = io_ids[r];
+      const int32_t now = e >= 0 && e < num_experts ? e : -1;
+      changed += submitted_task ? now != route_expert[r] : now >= 0;
+    }
+    ++ids_tasks;
+    if (changed > 0 && ++ids_changed_tasks <= 8)
+      std::fprintf(stderr, "[freetoken/cpu_moe] ids check: task %lld (layer %llu, %llu tokens, %s): %lld of %lld route ids changed after the doorbell\n",
+                   static_cast<long long>(ids_tasks), static_cast<unsigned long long>(t.layer),
+                   static_cast<unsigned long long>(t.num_tokens), submitted_task ? "computed" : "skipped as empty",
+                   static_cast<long long>(changed), static_cast<long long>(n));
+    if (ids_tasks % 50000 == 0) report_ids_check();
+  }
+  void report_ids_check() const {
+    std::fprintf(stderr, "[freetoken/cpu_moe] ids check: %lld of %lld tasks saw an id change after the doorbell\n",
+                 static_cast<long long>(ids_changed_tasks), static_cast<long long>(ids_tasks));
+  }
 
   // ---- --moe-bank-prefetch (Kai): page in this task's cold rows before the workers fault on them ----
   // (Kept as the LAST members of the executor: inserted among the flag-handshake members, they once
@@ -779,6 +810,13 @@ struct CpuMoeExecutor {
   std::atomic<uint64_t> pf_bytes_advised{0};
   std::atomic<uint64_t> pf_ns{0};            // time spent in the prefetch calls
   std::atomic<int> pf_errno{0};              // last madvise failure (0 = none)
+  // Kai: the step's expert ids, read from the IO rows once in submit (-1 = no work). Everything after reads this copy:
+  // grouping the routes indexes its tables by the id, and the IO rows are written from the GPU side, so a second read
+  // that differs from the first (an input copy that lands late) would index out of the tables. (At the end of the
+  // executor for the same reason as the prefetch members above.)
+  std::vector<int32_t> route_expert;
+  const bool ids_check = [] { const char* v = std::getenv("FT_CPU_MOE_IDS_CHECK"); return v != nullptr && v[0] == '1'; }();
+  int64_t ids_tasks = 0, ids_changed_tasks = 0;  // coordinator thread only
 };
 
 }  // namespace
