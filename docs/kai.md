@@ -541,15 +541,17 @@ and `--indexer-kv-dtype fp8` (the compressed index keys in 8 bits). What this fo
   weights are 1.7 GiB, is the 35B-A3B for this card.
 
 **On RTX 3060 12 GB cards it is usable, and one card is enough.** The same checkpoint, 64k of
-context, hybrid, `--moe-cpu-layers auto`, 7 CPU threads, `--mm-encoder-weights cpu`, one run of
-each (2026-12-05); decode is the server's `gen throughput` over a 1,500-token answer, prompt
+context, hybrid, `--moe-cpu-layers auto`, 7 CPU threads, `--mm-encoder-weights cpu`, two
+sessions on 2026-12-05 (the `--spec-mtp 3` row is from the first, the others from the second);
+decode is the server's `gen throughput` over a 1,500-token answer, prompt
 processing is a 30k-token prompt sent twice:
 
 | | decode | prompt processing | experts found on the GPU |
 |---|---|---|---|
-| two cards (`--pp-size 2`) | 38.5 tokens/s | 1,557 / 1,653 tokens/s | 96.9% |
+| two cards (`--pp-size 2`) | 38.9 tokens/s | 2,755 / 2,863 tokens/s | 96.9% |
 | two cards, `--spec-mtp 3` | 40.1 tokens/s (2.39 accepted a step of 59.7 ms) | 2,312 / 2,507 tokens/s | 96.3% |
-| one card | 37.7 tokens/s | 2,110 / 2,132 tokens/s | 67.8% |
+| one card | 37.8 tokens/s | 1,990 / 2,027 tokens/s | 69.1% |
+| one card, `--kv-cache-dtype nvfp4 --indexer-kv-dtype fp8` | 39.2 tokens/s | 1,912 / 2,042 tokens/s | 77.9% |
 
 - The second card buys little: two cards hold nearly every expert, and one card with a third of
   the lookups going to the CPU or over PCIe decodes within 1 token/s of them.
@@ -557,7 +559,11 @@ processing is a 30k-token prompt sent twice:
   without it: a step without the head is already short.
 - A four-colour image through `--mm-encoder-weights cpu` and a tool call answer correctly.
 - `--kv-cache-dtype nvfp4` does not start with `--pp-size 2` (`does not support tensor
-  parallelism yet`, upstream's check); it has not been run on one card here.
+  parallelism yet`, upstream's check). On one card it starts and answers: the 64k key-value
+  cache takes 0.37 GiB instead of 1.29, `--moe-cache-auto` gives the room to experts (1,676
+  slots against 1,123), and decode gains 4%.
+- The first session, which was this checkpoint's first launch on the machine, measured the
+  two-card prompt processing at 1,557 / 1,653 tokens/s and one card at 2,110 / 2,132.
 - The startup log warns that `ft bench bw` has no row for this model's expert size (2048x512)
   and falls back to a fixed fetch cap of 1; `ft bench bw --model <checkpoint>` measures it.
   These figures are without that row.
