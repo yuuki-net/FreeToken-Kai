@@ -1,7 +1,7 @@
 # FreeToken Kai (改)
 
 An unofficial fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken),
-merged with upstream `main` at commit `d965835` (2026-12-04). It is not affiliated with, endorsed
+merged with upstream `main` at commit `6afb15f` (2026-12-04). It is not affiliated with, endorsed
 by, or supported by FlashML. The license is unchanged (Apache-2.0).
 
 The fork adds eleven things upstream does not have:
@@ -505,10 +505,13 @@ and `--indexer-kv-dtype fp8` (the compressed index keys in 8 bits). What this fo
   in the repository (`tokenization_qwen4.py` over tiktoken, `trust_remote_code`), and beside it
   the same vocabulary as a standard `tokenizer.json` with a Jinja chat template, in
   `tokenizer-compat/`. transformers will not load the first without being told to trust it: on a
-  terminal it asks, without one it raises, and the server does not start. This fork reads the
-  `tokenizer-compat/` folder instead and says so in the log; the server's tool-call and
-  reasoning parsers are written against that template's output. The repository's own chat
-  encoding (`encoding_qwen4.py`) is not used.
+  terminal it asks, without one it raises, and the server does not start. Upstream reads the
+  `tokenizer-compat/` folder for this family since `c1476c4` (#988). What is left of this fork's
+  own reading is around it: the loader never runs or asks about checkpoint code
+  (`trust_remote_code=False`), and a checkpoint the registry does not map to that folder but
+  which has one is read from it, with a line in the log. The server's tool-call and reasoning
+  parsers are written against that template's output. The repository's own chat encoding
+  (`encoding_qwen4.py`) is not used.
 - **`--mm-encoder-weights cpu`.** transformers 5.18 has no `qwen4_moe`, so its `AutoConfig`
   refuses the checkpoint; the CPU tower is the Flash-Next vision class built from the checkpoint's
   `vision_config` (27 blocks, 447M parameters).
