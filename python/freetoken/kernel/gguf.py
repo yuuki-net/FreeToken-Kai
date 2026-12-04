@@ -73,6 +73,12 @@ def _module():
 
     extra_cuda_cflags = ["-O3", "--expt-relaxed-constexpr"]
     host_cxx = _host_compiler()
+    # CXX / CC are this build's alone. Left set, they pick the host compiler of every flashinfer
+    # op the process builds afterwards (its JIT reads CXX, and writes it into the op's
+    # build.ninja, so an op built under the other compiler is rebuilt): with nvcc 13.3 and
+    # clang 21, flashinfer 0.6.18's norm.cu does not compile under clang, and a Qwen4-35B-A3B
+    # server with --dense-quant q8_0 died in its decode graph capture on an RTX 2060.
+    saved = {name: os.environ.get(name) for name in ("CXX", "CC")}
     if host_cxx is not None:
         # Point both nvcc's host pass (-ccbin) and torch's C++ compile (CXX) at a
         # libtorch/nvcc-compatible compiler. Force (not setdefault): the system
@@ -84,14 +90,21 @@ def _module():
 
     # gguf_kernel.cu carries its own PYBIND11_MODULE (appended at the end), so a
     # plain `load` of the single source compiles + binds the ggml_* ops.
-    return load(
-        name="freetoken_gguf_kernels",
-        sources=[str(_CSRC / "gguf_kernel.cu")],
-        extra_include_paths=[str(_CSRC)],
-        extra_cuda_cflags=extra_cuda_cflags,
-        build_directory=_build_directory(),
-        verbose=True,
-    )
+    try:
+        return load(
+            name="freetoken_gguf_kernels",
+            sources=[str(_CSRC / "gguf_kernel.cu")],
+            extra_include_paths=[str(_CSRC)],
+            extra_cuda_cflags=extra_cuda_cflags,
+            build_directory=_build_directory(),
+            verbose=True,
+        )
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 # ---- thin typed wrappers (signatures mirror sgl_kernel.quantization.gguf) ----
