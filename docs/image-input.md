@@ -53,8 +53,9 @@ chunked prefill, `--pp-size` and `--spec-mtp` behave the same.
 - The last `FT_IMAGE_EMBED_CACHE` (default 32, `0` disables) images stay cached by the same
   content hash, since chat clients resend a conversation's images every turn and again for
   title generation.
-- Supported: Qwen3.8-Flash-Next (`qwen4_exp`), the Qwen3.5-MoE family (Qwen3.6-35B-A3B,
-  Ornith-1.5-35B-A3B) and dense Qwen3.5. A tower with DeepStack (Qwen3-VL proper) and the
+- Supported: Qwen3.8-Flash-Next (`qwen4_exp`), Qwen4-35B-A3B (`qwen4_moe`, the same tower, built
+  from the checkpoint's own config since transformers 5.18 does not know the name), the
+  Qwen3.5-MoE family (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B) and dense Qwen3.5. A tower with DeepStack (Qwen3-VL proper) and the
   other image families (Gemma-4, GLM-5.3-Flash, Muse-Glimmer, MiniMax-M3) are refused at start.
 - Use `--image-max-tokens` to bound the CPU time and the prompt length: the Qwen VL processor's
   own limit is 16384 tokens per image (a 4032x3024 photo becomes 11844 tokens). `256` keeps one

@@ -1,7 +1,7 @@
 # FreeToken Kai (改)
 
 An unofficial fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken),
-merged with upstream `main` at commit `81c162b` (2026-11-29). It is not affiliated with, endorsed
+merged with upstream `main` at commit `d965835` (2026-12-04). It is not affiliated with, endorsed
 by, or supported by FlashML. The license is unchanged (Apache-2.0).
 
 The fork adds eleven things upstream does not have:
@@ -490,6 +490,45 @@ long prompt at a fifth of the two-card rate; the two cards are the configuration
 The console's **Recommended** proposes these flags when the model is Qwen3.8-Flash-Next and there
 is one card whose VRAM the non-expert weights nearly fill; with `--num-tokens` set, the benchmark
 leaves the context length where it is.
+
+## Qwen4-35B-A3B
+
+Upstream `d965835` (#981, merged 2026-12-04) serves Qwen4-35B-A3B (`model_type` `qwen4_moe`) on
+the Qwen3.8-Flash-Next classes: the same GDN + QSA + PLE architecture with the same tensor names,
+at 40 layers, hidden 2048 and 256 experts of 512 -- the size of the 35B-A3B models the RTX 2060
+section above is about, with a 1M-token position range. It brings two cache options of its own:
+`--kv-cache-dtype nvfp4` (e2m1 values with one e4m3 scale per 16 channels, for this model only)
+and `--indexer-kv-dtype fp8` (the compressed index keys in 8 bits). What this fork adds:
+
+- **The tokenizer loads without running checkpoint code.** The released repositories
+  (`Qwen/Qwen4-35B-A3B`, its `-FP8`, `RadixArk/Qwen4-35B-A3B-NVFP4`) keep their tokenizer as code
+  in the repository (`tokenization_qwen4.py` over tiktoken, `trust_remote_code`), and beside it
+  the same vocabulary as a standard `tokenizer.json` with a Jinja chat template, in
+  `tokenizer-compat/`. transformers will not load the first without being told to trust it: on a
+  terminal it asks, without one it raises, and the server does not start. This fork reads the
+  `tokenizer-compat/` folder instead and says so in the log; the server's tool-call and
+  reasoning parsers are written against that template's output. The repository's own chat
+  encoding (`encoding_qwen4.py`) is not used.
+- **`--mm-encoder-weights cpu`.** transformers 5.18 has no `qwen4_moe`, so its `AutoConfig`
+  refuses the checkpoint; the CPU tower is the Flash-Next vision class built from the checkpoint's
+  `vision_config` (27 blocks, 447M parameters).
+- **Console.** *Recommended* treats it as a 35B-A3B (`--host-embedding` on a card of 8 GB or
+  less, `--prefill-mixer-pieces 2` on one card) and does not carry over what was measured on
+  Flash-Next alone (the dense formats, the MTP window, the chunk budget); the benchmark tries
+  those on it as candidates and keeps what measures faster.
+- The fork's `--kv-cache-dtype q8_0` / `q4_0` apply to it as they do to Flash-Next, and are a
+  separate choice from `nvfp4`: `q4_0` and `nvfp4` both store a K/V row in 144 bytes where bf16
+  takes 512 (20 KiB a token over the ten attention layers, 5.6 KiB with either), and a prefill
+  over `q8_0` / `q4_0` expands the pages it reads to 16 bits first off Hopper and datacenter
+  Blackwell (see the next sections), which `nvfp4` does not do. `--prefix-disk-cache` stores
+  `q8_0` / `q4_0` and bf16 pages and refuses `nvfp4`; with `--indexer-kv-dtype fp8` its entries
+  carry the 8-bit index keys and are not read by a server started without it.
+
+**Checked without weights, not yet run.** Against the tensor table of
+`RadixArk/Qwen4-35B-A3B-NVFP4` (every name, shape and file size, zero data) the dense reader emits
+exactly the model's state dict, the CPU tower loads with `strict=True`, and the tokenizer's ids
+for the model card's example prompt match the card. No machine of this fork has served the
+real weights yet, so there are no speed, memory or `--spec-mtp` figures for it here.
 
 ## Speculative decoding with the checkpoint's MTP head (`--spec-mtp K`)
 
