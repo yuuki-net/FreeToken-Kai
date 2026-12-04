@@ -29,6 +29,8 @@ class EngineConfig:
     hf_overrides: Mapping[str, Any] = field(default_factory=dict)
     max_running_req: int = 4
     attention_backend: str = "auto"
+    # --indexer-kv-dtype: "auto" keeps the indexer key cache in the compute dtype
+    indexer_kv_dtype: str = "auto"
     moe_strategy: str = "auto"
     # old name of moe_strategy; __post_init__ folds it in
     moe_backend: str | None = field(default=None, repr=False)

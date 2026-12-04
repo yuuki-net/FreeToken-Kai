@@ -18,7 +18,7 @@ Commands:
   launch      Configure and launch an agent against a FreeToken server
   checkpoint  Convert an HF safetensors checkpoint to FTW
   bank        Inspect, pack, verify or reorder the --moe-bank-ram bank file
-  bench       Run a micro-benchmark (e.g. "bench bw" = CPU vs PCIe bandwidth)
+  bench       Run a benchmark ("bench bw" = CPU vs PCIe bandwidth, "bench serve" = API speed)
   doctor      Check this host for a feature (e.g. "doctor disk" = --moe-bank-ram)
 
 Use "ft <command> --help" for command-specific options.
@@ -81,7 +81,8 @@ def _print_bench_help(file: TextIO) -> None:
         """usage: ft bench <subcommand> [args]
 
 Subcommands:
-  bw   Benchmark CPU vs PCIe bandwidth and pick the MoE backend (hybrid/offload)
+  bw      Benchmark CPU vs PCIe bandwidth and pick the MoE backend (hybrid/offload)
+  serve   Benchmark prefill / decode speed of a running ft serve through its API
 
 Use "ft bench <subcommand> --help" for subcommand-specific options.""",
         file=file,
@@ -100,6 +101,10 @@ def _run_bench(argv: list[str]) -> int:
         from freetoken.moe.benchbw import main
 
         return main(argv[1:], prog="ft bench bw")
+    if sub == "serve":
+        from freetoken.benchmark.serve import main
+
+        return main(argv[1:], prog="ft bench serve")
     print(f"unknown ft bench subcommand: {sub}", file=sys.stderr)
     _print_bench_help(sys.stderr)
     return 2

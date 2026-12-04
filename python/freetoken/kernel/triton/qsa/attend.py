@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.attention import _dequant_tile
-from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile
+from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
 from freetoken.kvcache.format import NONE, KVFormat
 from freetoken.utils import init_logger
 from freetoken.utils.torch_utils import clear_cuda_error
@@ -340,6 +340,22 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 mask=valid[:, None],
                 other=0.0,
             )
+        elif KV_FMT == "nvfp4":
+            slot_rows = (safe_page * PAGE_SIZE + page_offset)[:, None]
+            keys = tl.trans(
+                kv_tile_fp4(
+                    k_cache_ptr + (safe_page * stride_k_block + page_offset * stride_k_token)[:, None] + kv_head * stride_k_head,
+                    k_scale_ptr + slot_rows * stride_k_scale + kv_head * (HEAD_DIM // 16),
+                    valid,
+                    HEAD_DIM,
+                )
+            )
+            values = kv_tile_fp4(
+                v_cache_ptr + (safe_page * stride_v_block + page_offset * stride_v_token)[:, None] + kv_head * stride_v_head,
+                v_scale_ptr + slot_rows * stride_v_scale + kv_head * (HEAD_DIM // 16),
+                valid,
+                HEAD_DIM,
+            )
         else:
             keys = kv_tile(
                 k_cache_ptr
@@ -506,7 +522,7 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA sparse attention requires a positive selection width")
     head_dim = q.shape[2]
     if kv_quant is None:
-        if q.shape[2] != k_cache.shape[3] or q.shape[1] % k_cache.shape[2]:
+        if k_cache.shape[3] != kv_format.elem_dim(q.shape[2]) or q.shape[1] % k_cache.shape[2]:
             raise ValueError("QSA sparse attention requires valid grouped-query heads")
         if not kv_format.quantized:
             assert q.dtype == k_cache.dtype == v_cache.dtype

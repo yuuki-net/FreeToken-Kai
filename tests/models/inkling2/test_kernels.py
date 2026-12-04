@@ -17,9 +17,9 @@ from freetoken.kernel.triton.inkling2 import (  # noqa: E402
     EPI_L2_CLIP,
     EPI_RESIDUAL,
     EPI_RMS_NORM,
-    _decode_split_caps,
     attn_res,
     decode_attention,
+    decode_bias,
     extend_attention,
     short_conv,
 )
@@ -143,37 +143,63 @@ def test_extend_attention_batches_requests(window, kv_format, splits):
         torch.testing.assert_close(out[lo:hi].float(), want.float(), atol=2e-2, rtol=2e-2)
 
 
-def _two_round_pairs():
-    """Fewest [33, 600] pairs to add to the 4-request decode batch so long full-layer requests take a second round of splits."""
-    for n in range(1, 256):
-        cap, short = _decode_split_caps(4 + 2 * n, HKV, None, torch.cuda.current_device())
-        if cap > short:
-            return n
-    raise AssertionError("no batch width takes two rounds of splits on this GPU")
+def wide_pairs():
+    """[33, 600] pairs that make the 4-request decode batch at least as wide as a wave of 4-warp stage 1 CTAs per KV head, so every full-layer request takes one split."""
+    props = torch.cuda.get_device_properties(DEV)
+    return -(-props.multi_processor_count * (props.max_threads_per_multi_processor // 128) // HKV // 2)
 
 
 @pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head"])
 @pytest.mark.parametrize("window", [None, 300])
 @pytest.mark.parametrize("wide", [False, True])
-def test_decode_attention_splits_match_the_reference(window, kv_format, wide):
+# query rows per request, as a verify step's k + 1; the one-key request keeps one
+@pytest.mark.parametrize("rows", [1, 2, 8])
+def test_decode_attention_splits_match_the_reference(window, kv_format, wide, rows):
     torch.manual_seed(1)
     lens = [1, 290, 1500, 4000]
     if wide:
-        lens += [33, 600] * _two_round_pairs()
-    B = len(lens)
+        lens += [33, 600] * wide_pairs()
+    q_lens = [min(rows, n) for n in lens]
+    B, T = len(lens), sum(q_lens)
     slots, k_cache, v_cache, quant, k_rows, v_rows, _, _ = _paged(sum(lens), kv_format)
-    indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEV)
-    q = torch.randn(B, HQ, D, device=DEV).bfloat16()
-    gate = torch.randn(B, HQ * D, device=DEV).bfloat16()
-    bias = torch.randn(B, HQ, E, device=DEV).bfloat16()
-    sinks = torch.randn(B, HQ, device=DEV) + 6
-    out = torch.empty(B, HQ * D, device=DEV, dtype=torch.bfloat16)
-    decode_attention(q, k_cache, v_cache, gate, bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant)
-    for b, n in enumerate(lens):
-        rows = slots[indptr[b] : indptr[b + 1]].long()
-        want = _ref_attention(q[b : b + 1], k_rows[rows], v_rows[rows], gate[b : b + 1], bias[b : b + 1], sinks[b : b + 1],
-                              torch.tensor([n - 1], device=DEV), window)
-        torch.testing.assert_close(out[b : b + 1].float(), want.float(), atol=2e-2, rtol=2e-2)
+    i32 = dict(dtype=torch.int32, device=DEV)
+    indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], **i32)
+    qo_indptr = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], **i32)
+    q = torch.randn(T, HQ, D, device=DEV).bfloat16()
+    gate = torch.randn(T, HQ * D, device=DEV).bfloat16()
+    rel = torch.randn(T, HQ, 16, device=DEV).bfloat16()
+    rel_proj = (torch.randn(16, E, device=DEV) / 4).bfloat16()
+    bias = (rel.float() @ rel_proj.float()).bfloat16()
+    sinks = torch.randn(T, HQ, device=DEV) + 6
+    out = torch.empty(T, HQ * D, device=DEV, dtype=torch.bfloat16)
+    multi = dict(qo_indptr=qo_indptr, max_q_len=rows) if rows > 1 else {}
+    rows_bias = decode_bias(rel, rel_proj, indptr, window, **multi)
+    decode_attention(q, k_cache, v_cache, gate, rows_bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant, **multi)
+    # a request's rows are its newest keys
+    pos = torch.cat([torch.arange(n - t, n, device=DEV) for n, t in zip(lens, q_lens)])
+    for b in range(B):
+        keys = slots[indptr[b] : indptr[b + 1]].long()
+        lo, hi = int(qo_indptr[b]), int(qo_indptr[b + 1])
+        want = _ref_attention(q[lo:hi], k_rows[keys], v_rows[keys], gate[lo:hi], bias[lo:hi], sinks[lo:hi], pos[lo:hi], window)
+        torch.testing.assert_close(out[lo:hi].float(), want.float(), atol=2e-2, rtol=2e-2)
+    if rows == 1:
+        return
+    # one-row decodes of the same cache, each seeing the keys up to its own row
+    req = torch.repeat_interleave(torch.arange(B), torch.tensor(q_lens)).tolist()
+    seen = torch.cat([slots[int(indptr[b]) : int(indptr[b]) + p + 1] for b, p in zip(req, pos.tolist())])
+    single = torch.empty_like(out)
+    single_indptr = torch.cat([pos.new_zeros(1), (pos + 1).cumsum(0)]).int()
+    decode_attention(q, k_cache, v_cache, gate, decode_bias(rel, rel_proj, single_indptr, window), sinks, single_indptr, seen,
+                     D**-0.5, window, E, single, **quant)
+    torch.testing.assert_close(out.float(), single.float(), atol=2e-2, rtol=2e-2)
+    if kv_format == "none":
+        # the prefill path over the same keys, the rows' own taken from the cache
+        own = torch.cat([slots[indptr[b + 1] - t : indptr[b + 1]] for b, t in enumerate(q_lens)]).long()
+        ext = torch.empty_like(out)
+        extend_attention(q, k_cache, v_cache, gate, bias, sinks, qo_indptr, indptr, slots,
+                         torch.tensor([n - t for n, t in zip(lens, q_lens)], **i32), rows, D**-0.5, window, E, ext,
+                         k_extend=k_cache[own], v_extend=v_cache[own])
+        torch.testing.assert_close(out.float(), ext.float(), atol=2e-2, rtol=2e-2)
 
 
 def _ref_conv(x, weight, scale, dyn=None, head_dim=128):
@@ -234,6 +260,79 @@ def test_short_conv_carries_its_inputs_across_chunks_and_decode(dynamic):
         got.append(short_conv(x[t : t + 1], w, rows.rows, rows.row_map, slots0[: t + 1], torch.tensor([0, t + 1], **i32),
                               torch.tensor([t], **i32), scale, decode=True, dynamic=dyn[t : t + 1] if dynamic else None))
     torch.testing.assert_close(torch.cat(got).float(), want.float(), atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_short_conv_verify_rows_match_decode_steps(dynamic):
+    """A verify step runs each request's k + 1 rows as one chunk: bit for bit what k + 1 decode steps give. After a rollback
+    the next step reads inputs from the middle of the step before (its accepted tokens), where a prefill's next chunk only
+    reads the tail of the chunk before it."""
+    torch.manual_seed(5)
+    C, K, R, n = 1024, 4, 8, 3  # rows per request, accepted rows of the first step
+    scale = 1 / math.sqrt((2 * K if dynamic else K) + 1)
+    w = torch.randn(C, K, device=DEV) * 0.4
+    i32 = dict(dtype=torch.int32, device=DEV)
+    prompts = (13, 6)
+    # each request's inputs: its prompt, the n accepted tokens, then the next step's R tokens
+    xs = [torch.randn(p + n + R, C, device=DEV).bfloat16() for p in prompts]
+    dyns = [torch.randn(p + n + R, C // 128, K, device=DEV).bfloat16() if dynamic else None for p in prompts]
+    # the first step's rejected drafts
+    bad_x = torch.randn(2, R - n, C, device=DEV).bfloat16()
+    bad_dyn = torch.randn(2, R - n, C // 128, K, device=DEV).bfloat16()
+    rows = _Rows(C)
+    perm = torch.randperm(128, device=DEV).int()
+    tables = [perm[: prompts[0] + R], perm[prompts[0] + R : sum(prompts) + 2 * R]]
+    fresh = perm[sum(prompts) + 2 * R :]
+
+    def layout(tables, lens):
+        return torch.cat([t[:m] for t, m in zip(tables, lens)]), torch.tensor([0, lens[0], sum(lens)], **i32)
+
+    def verify(tables, starts, x, dyn):
+        kv, indptr = layout(tables, [s + R for s in starts])
+        return short_conv(x, w, rows.rows, rows.row_map, kv, indptr, torch.tensor(starts, **i32), scale, decode=False,
+                          q_to_req=torch.tensor([0] * R + [1] * R, **i32), cu_q=torch.tensor([0, R, 2 * R], **i32), dynamic=dyn)
+
+    def decode_steps(tables, starts, x, dyn, buf):
+        kv, indptr = layout(tables, [s + R for s in starts])
+        out = [short_conv(x[[r, R + r]], w, buf, rows.row_map, kv, indptr, torch.tensor([s + r for s in starts], **i32), scale,
+                          decode=True, dynamic=None if dyn is None else dyn[[r, R + r]]) for r in range(R)]
+        return torch.stack(out, 1).flatten(0, 1)
+
+    # the prompts, with rows for their tails only, as the cache gives them
+    for t, p in zip(tables, prompts):
+        rows.give(t[p - (K - 1) : p])
+    kv, indptr = layout(tables, prompts)
+    y = short_conv(torch.cat([x[:p] for x, p in zip(xs, prompts)]), w, rows.rows, rows.row_map, kv, indptr,
+                   torch.tensor([0, 0], **i32), scale, decode=False, q_to_req=torch.tensor([0] * prompts[0] + [1] * prompts[1], **i32),
+                   cu_q=indptr, dynamic=torch.cat([d[:p] for d, p in zip(dyns, prompts)]) if dynamic else None)
+    got = [[y[: prompts[0]]], [y[prompts[0] :]]]
+    # the decode steps keep their rows apart, so they read only what they wrote themselves
+    step_rows = rows.rows.clone()
+
+    # step 1: every verify row gets a row; n of R accepted
+    for t, p in zip(tables, prompts):
+        rows.give(t[p : p + R])
+    x1 = torch.cat([torch.cat([x[p : p + n], bad_x[b]]) for b, (x, p) in enumerate(zip(xs, prompts))])
+    d1 = torch.cat([torch.cat([d[p : p + n], bad_dyn[b]]) for b, (d, p) in enumerate(zip(dyns, prompts))]) if dynamic else None
+    y1 = verify(tables, prompts, x1, d1)
+    torch.testing.assert_close(y1, decode_steps(tables, prompts, x1, d1, step_rows), atol=0, rtol=0)
+    for b in range(2):
+        got[b].append(y1[b * R : b * R + n])
+
+    # the rollback drops the rejected positions' rows; step 2 starts after the accepted ones, on new slots
+    for t, p in zip(tables, prompts):
+        rows.row_map[t[p + n : p + R].long()] = 0
+    tables = [torch.cat([t[: p + n], fresh[b * R : (b + 1) * R]]) for b, (t, p) in enumerate(zip(tables, prompts))]
+    starts = [p + n for p in prompts]
+    for t, s in zip(tables, starts):
+        rows.give(t[s : s + R])
+    x2 = torch.cat([x[s : s + R] for x, s in zip(xs, starts)])
+    d2 = torch.cat([d[s : s + R] for d, s in zip(dyns, starts)]) if dynamic else None
+    y2 = verify(tables, starts, x2, d2)
+    torch.testing.assert_close(y2, decode_steps(tables, starts, x2, d2, step_rows), atol=0, rtol=0)
+    for b in range(2):
+        got[b].append(y2[b * R : (b + 1) * R])
+        torch.testing.assert_close(torch.cat(got[b]).float(), _ref_conv(xs[b], w, scale, dyns[b]).float(), atol=1e-2, rtol=1e-2)
 
 
 def test_short_conv_epilogues():
