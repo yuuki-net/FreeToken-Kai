@@ -32,6 +32,8 @@ class DisabledTqdm(tqdm):
 # with trust_remote_code) and, next to it, the same vocabulary as a standard tokenizer.json with
 # a Jinja chat template. The server reads the second: it runs no code from a checkpoint, and its
 # chat, tool-call and reasoning parsers are written against the Jinja template's output.
+# Upstream names the folder per family (ModelSpec.tokenizer_subfolder, #988); this is what is left
+# for a checkpoint whose architecture the registry does not map to it.
 COMPAT_TOKENIZER_DIR = "tokenizer-compat"
 
 
@@ -58,7 +60,9 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     try:
         # trust_remote_code=False: a tokenizer that exists only as code in the checkpoint raises
         # here instead of asking "run the custom code? [y/N]" on the server's terminal
-        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+        tokenizer = AutoTokenizer.from_pretrained(
+            model_path, subfolder=tokenizer_subfolder(model_path), trust_remote_code=False
+        )
     except ValueError as exc:
         tokenizer = _load_compat_tokenizer(model_path, exc)
     # Some Mistral models store chat_template in a separate JSON file
@@ -70,6 +74,17 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         except Exception:
             pass
     return tokenizer
+
+
+def tokenizer_subfolder(model_path: str) -> str:
+    """The family's ``ModelSpec.tokenizer_subfolder``, or "" (the checkpoint root)."""
+    from freetoken.models.register import get_model_spec
+
+    try:
+        spec = get_model_spec((cached_load_hf_config(model_path).architectures or [None])[0])
+    except Exception:  # noqa: BLE001 -- a tokenizer-only dir or an unknown architecture reads the root
+        return ""
+    return spec.tokenizer_subfolder or ""
 
 
 def load_image_processor(model_path: str) -> Any:
