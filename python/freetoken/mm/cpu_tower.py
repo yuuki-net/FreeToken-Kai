@@ -28,6 +28,10 @@ VISUAL_PREFIXES = ("model.visual.", "visual.")
 # HF model_type -> (module, class) of the vision tower transformers implements for it.
 _VISION_CLASSES = {
     "qwen4_exp": ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpVisionModel"),
+    # Qwen4-35B-A3B: Flash-Next's tower under the released name (same tensor names; depth, widths and
+    # patching come from the checkpoint's vision_config). transformers 5.18 has no qwen4_moe module,
+    # so the Flash-Next class is built from the raw config.json section (_tower_config).
+    "qwen4_moe": ("transformers.models.qwen4_exp.modeling_qwen4_exp", "Qwen4ExpVisionModel"),
     "qwen3_5_moe": ("transformers.models.qwen3_5_moe.modeling_qwen3_5_moe", "Qwen3_5MoeVisionModel"),
     "qwen3_5": ("transformers.models.qwen3_5.modeling_qwen3_5", "Qwen3_5VisionModel"),
 }
@@ -78,6 +82,32 @@ def load_prefixed_state(model_path: str, prefixes: Iterable[str] = VISUAL_PREFIX
     return state
 
 
+def _checkpoint_config(model_path: str) -> Any:
+    """The checkpoint's config: transformers' own class, or the raw config.json when the installed
+    transformers does not know the model_type (the engine's own fallback, utils/hf.py)."""
+    from transformers import AutoConfig
+
+    try:
+        return AutoConfig.from_pretrained(model_path)
+    except ValueError as exc:
+        if "model type" not in str(exc):
+            raise
+        from freetoken.utils.hf import RawConfigShim, _raw_config_json
+
+        return RawConfigShim(_raw_config_json(model_path))
+
+
+def _tower_config(vc: Any, model_cls: Any) -> Any:
+    """``vc`` as ``model_cls``'s own config class: a raw config.json section is rebuilt as one."""
+    from freetoken.utils.hf import RawConfigShim
+
+    if not isinstance(vc, RawConfigShim):
+        return vc
+    data = vc.to_dict()
+    data.pop("model_type", None)  # the checkpoint's name for the section, not the class's
+    return model_cls.config_class(**data)
+
+
 def check_cpu_tower(hf: Any, model_path: str = "") -> Any:
     """The checkpoint config's vision_config, if --mm-encoder-weights cpu can serve it (ValueError
     otherwise) -- from the config alone, so a server refuses at start rather than at its first image."""
@@ -101,12 +131,11 @@ class CpuVisionTower:
 
     @classmethod
     def from_checkpoint(cls, model_path: str, dtype: torch.dtype = torch.float32) -> "CpuVisionTower":
-        from transformers import AutoConfig
-
-        hf = AutoConfig.from_pretrained(model_path)
-        vc = check_cpu_tower(hf, model_path)
+        hf = _checkpoint_config(model_path)
+        model_cls = vision_model_class(getattr(hf, "model_type", ""))
+        vc = _tower_config(check_cpu_tower(hf, model_path), model_cls)
         vc._attn_implementation = "sdpa"
-        model = vision_model_class(getattr(hf, "model_type", ""))(vc).to(dtype).eval()
+        model = model_cls(vc).to(dtype).eval()
         model.load_state_dict(load_prefixed_state(model_path), strict=True)
         return cls(model, dtype)
 
@@ -141,9 +170,7 @@ class CpuImageEncoder:
     @classmethod
     def for_checkpoint(cls, model_path: str) -> "CpuImageEncoder":
         """An encoder whose tower loads at the first image; the checkpoint is checked now."""
-        from transformers import AutoConfig
-
-        check_cpu_tower(AutoConfig.from_pretrained(model_path), model_path)
+        check_cpu_tower(_checkpoint_config(model_path), model_path)
         return cls(model_path=model_path)
 
     def _tower(self) -> Any:

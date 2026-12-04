@@ -15,6 +15,11 @@ from __future__ import annotations
 import importlib.util
 from dataclasses import dataclass, field
 
+# Qwen3.8-Flash-Next and Qwen4-35B-A3B: one architecture (GDN + QSA + PLE, an MTP head with a bf16
+# lm_head) under two model_type names. Everything below that is keyed on it is a candidate that gets
+# measured on the machine before it is kept, so the newer model takes the same trials.
+QSA_FAMILY = ("qwen4_exp", "qwen4_moe")
+
 # the expert formats whose kernels --quant-backend can pick, as ft serve names them
 MOE_KERNELS = {"nvfp4": ("triton", "marlin", "b12x"), "mxfp4": ("triton", "triton_gptoss")}
 
@@ -281,7 +286,7 @@ def plan(args: list[str], facts: dict, hw: dict, mode: str = "standard", modules
     # 90% is not tried: it never won (two RTX 3060s: 597 against 669 tok/s on 2026-09-17, 614 against
     # 662 on 2026-10-13), and with the Q2_0 experts the backend died in the middle of a 16k-token prompt
     pieces = flag_value(args, "--prefill-mixer-pieces")
-    if gdn and (model_type == "qwen4_exp" or (model_type == "qwen3_5_moe" and pp == 1)):
+    if gdn and (model_type == "qwen4_exp" or (model_type in ("qwen3_5_moe", "qwen4_moe") and pp == 1)):
         if pieces != "4":
             add(Candidate("pieces_4", {"--prefill-mixer-pieces": "4", "--max-prefill-length": "16384"}, goal="prefill", gain=1.05, group="pieces",
                           what_ja="GDN と attention を 4 つに分け、チャンクの上限を 16384 に上げる（2060・Ornith で 722 tok/s の実測）",
@@ -298,7 +303,7 @@ def plan(args: list[str], facts: dict, hw: dict, mode: str = "standard", modules
         add(Candidate("no_host_embedding", {}, drop=("--host-embedding",), goal="either", thorough=True,
                       what_ja="埋め込み表を GPU に置く（VRAM を使うが、読み出しは GPU 内で済む）",
                       what_en="keep the embedding table on the GPU (uses VRAM, no PCIe gather)"))
-    if model_type == "qwen4_exp":
+    if model_type in QSA_FAMILY:
         # the dense weights: fp8 (W8A16, e4m3 expanded in the kernel), Q8_0 (int8 dp4a), or bf16.
         # On a card without fp8 tensor cores the Q8_0 kernels run a verify window's few-row GEMMs
         # at the memory bandwidth where fp8 ran at half of it: two RTX 3060s, Flash-Next with
@@ -342,7 +347,7 @@ def plan(args: list[str], facts: dict, hw: dict, mode: str = "standard", modules
         add(Candidate("send_ahead_3", {"--pp-send-ahead": "3"}, goal="prefill", gain=1.05, thorough=True,
                       what_ja="1 枚目が 2 枚目へ残差を 3 チャンク先まで送れるようにする",
                       what_en="let the first rank have three residual streams in flight to the next"))
-        if model_type == "qwen4_exp":
+        if model_type in QSA_FAMILY:
             add(Candidate("prefill_group_2", {"--pp-prefill-group": "2"}, goal="prefill", gain=1.05, thorough=True,
                           what_ja="2 枚目がチャンクを 2 つためて層ごとにまとめて処理する",
                           what_en="let the second rank hold two chunks and run them layer by layer"))
@@ -371,7 +376,7 @@ def plan(args: list[str], facts: dict, hw: dict, mode: str = "standard", modules
                           what_ja="窓を 5 トークンにして、ヘッドの確信度が 0.6 を下回った最初のドラフトで窓を切る（終わらない文章では効く。最後まで答えさせた質問では固定の窓と同じだった）",
                           what_en="a 5-token window cut at the first draft the head scores below 0.6 (helps text that runs on; on prompts answered to their end it matched a fixed window)"))
         # the packed head needs a bf16 (or Q8_0) lm_head: Flash-Next's is, Ornith's is NVFP4 and the engine skips it
-        if model_type == "qwen4_exp" and flag_value(args, "--spec-draft-head-quant") is None and flag_value(args, "--dense-quant") != "fp8":
+        if model_type in QSA_FAMILY and flag_value(args, "--spec-draft-head-quant") is None and flag_value(args, "--dense-quant") != "fp8":
             add(Candidate("draft_q4", {"--spec-draft-head-quant": "q4_0"}, code=True, hold_prefill=0.85, after=opened,
                           what_ja="ドラフトの採点を 4 bit に詰めた lm_head の複製で行う（ドラフト 1 回のヘッド読みが 1.9 → 1.1 ms。fp8 の dense とは組まない）",
                           what_en="score the drafts through a 4-bit copy of the lm_head (1.9 -> 1.1 ms per draft; not with fp8 dense)"))

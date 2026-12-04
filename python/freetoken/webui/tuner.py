@@ -534,7 +534,11 @@ def load_tokenizer(model: str):
     try:
         from transformers import AutoTokenizer
 
-        return AutoTokenizer.from_pretrained(model)
+        try:
+            return AutoTokenizer.from_pretrained(model, trust_remote_code=False)
+        except ValueError:
+            # a tokenizer kept as repo code (Qwen4-35B-A3B): the standard copy next to it, as the server does
+            return AutoTokenizer.from_pretrained(model, subfolder="tokenizer-compat", trust_remote_code=False)
     except Exception:  # noqa: BLE001
         return None
 

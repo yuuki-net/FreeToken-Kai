@@ -28,6 +28,26 @@ class DisabledTqdm(tqdm):
         super().__init__(*args, **kwargs)
 
 
+# Kai: Qwen4-35B-A3B ships its tokenizer as repo code (tokenization_qwen4.py over tiktoken, loaded
+# with trust_remote_code) and, next to it, the same vocabulary as a standard tokenizer.json with
+# a Jinja chat template. The server reads the second: it runs no code from a checkpoint, and its
+# chat, tool-call and reasoning parsers are written against the Jinja template's output.
+COMPAT_TOKENIZER_DIR = "tokenizer-compat"
+
+
+def _load_compat_tokenizer(model_path: str, cause: ValueError) -> PreTrainedTokenizerBase:
+    """The checkpoint's ``tokenizer-compat/`` tokenizer; re-raises ``cause`` when there is none."""
+    try:
+        tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=COMPAT_TOKENIZER_DIR, trust_remote_code=False)
+    except Exception:  # noqa: BLE001 - no such folder, or one that does not load: the first error is the one to show
+        raise cause from None
+    logger.info(
+        f"tokenizer: {model_path} keeps its own tokenizer as repo code (trust_remote_code); "
+        f"using the standard one in its {COMPAT_TOKENIZER_DIR}/ folder"
+    )
+    return tokenizer
+
+
 def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     from freetoken.models.gguf.reader import gguf_config_source
 
@@ -35,7 +55,12 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    try:
+        # trust_remote_code=False: a tokenizer that exists only as code in the checkpoint raises
+        # here instead of asking "run the custom code? [y/N]" on the server's terminal
+        tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=False)
+    except ValueError as exc:
+        tokenizer = _load_compat_tokenizer(model_path, exc)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:

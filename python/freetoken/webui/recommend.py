@@ -351,7 +351,9 @@ def recommend(model: str, *, extra_dirs: list[str] | None = None, experts: str |
     # --- prefill and dense weights: measured in this fork, and not upstream's defaults
     gdn = any("linear" in str(x) for x in facts.get("layer_types") or [])
     multi = len(cards) > 1 and resident and resident > vram * 0.75
-    if gdn and (facts.get("model_type") == "qwen4_exp" or (facts.get("model_type") == "qwen3_5_moe" and not multi)):
+    # Qwen4-35B-A3B (qwen4_moe) is taken with the 35B-A3B class it shares its size with: the Flash-Next
+    # proposals above and below this line stand on Flash-Next measurements and are not carried over to it
+    if gdn and (facts.get("model_type") == "qwen4_exp" or (facts.get("model_type") in ("qwen3_5_moe", "qwen4_moe") and not multi)):
         add("--prefill-mixer-pieces", "2",
             "プロンプト処理で GDN と attention だけをチャンクの中で 2 つに分け、チャンクを広げます（2060・Ornith で 490 → 649 tok/s、3060×2・Flash-Next で 437 → 546 tok/s の実測）。",
             "Runs GDN and attention over two pieces of each prefill chunk so the chunk can be wider (490 -> 649 tok/s on a 2060 with Ornith, 437 -> 546 on two 3060s with Flash-Next).")
@@ -423,7 +425,7 @@ def recommend(model: str, *, extra_dirs: list[str] | None = None, experts: str |
             "Let one prefill chunk use 75% of the free VRAM: on two RTX 3060s a 16k-token prompt went from 555 to 662 tok/s with the checkpoint's "
             "experts and from 834 to 1,010-1,028 with the Q2_0 ones. At 90% the server died with the Q2_0 experts and was slower with the "
             "checkpoint's (614), so 75% is where it stops.")
-    if facts.get("model_type") in ("qwen3_5_moe", "qwen4_exp") and (vram <= 8 * GiB or one_card):
+    if facts.get("model_type") in ("qwen3_5_moe", "qwen4_exp", "qwen4_moe") and (vram <= 8 * GiB or one_card):
         add("--host-embedding", None, "埋め込み表を RAM に置いて、その分の VRAM を KV に回します。",
             "Keep the embedding table in RAM and give its VRAM to the KV cache.")
 

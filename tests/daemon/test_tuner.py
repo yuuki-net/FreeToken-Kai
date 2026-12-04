@@ -269,6 +269,22 @@ def test_two_3060s_with_flash_next():
     assert {"pp_layers_26", "send_ahead_3", "prefill_group_2", "dense_bf16"} <= set(thorough)
 
 
+def test_qwen4_35b_a3b_takes_the_trials_of_its_architecture():
+    # Flash-Next's architecture under the released name (model_type qwen4_moe): the dense formats, the PLE
+    # table in RAM, the second rank's chunk grouping and the 4-bit draft head are tried on it as well
+    q4 = dict(FLASH, model_type="qwen4_moe", num_experts=256, num_layers=40, max_context=1048576,
+              layer_types=["linear_attention", "linear_attention", "linear_attention", "full_attention"] * 10,
+              ram_total=64 * GiB, weight_bytes=44 * GiB)
+    args = [a for a in FLASH_ARGS if a not in ("--dense-quant", "fp8")]
+    keys = set(_keys(args, q4, HW_3060, "thorough"))
+    assert {"dense_q8", "ple_pinned", "prefill_group_2", "draft_q4", "mtp_3", "mtp_5"} <= keys
+    assert "mtp_4" not in keys  # the 4-token window stays where it was measured (Flash-Next)
+    # the mixer pieces under --pp-size are Flash-Next's alone (measured there); on one card the newer model has them
+    assert keys == set(_keys(args, dict(q4, model_type="qwen4_exp"), HW_3060, "thorough")) - {"mtp_4", "pieces_1", "pieces_4"}
+    one_card = args[args.index("--moe-strategy"):]  # the same flags without --pp-size 2 --gpu 0,1
+    assert {"pieces_1", "pieces_4"} <= set(_keys(one_card, q4, HW_3060, "thorough"))
+
+
 def test_dense_q8_is_standard_without_fp8_tensor_cores_and_thorough_with_them():
     ampere = {"measurements": dict(HW_3060["measurements"], gpus=[{"index": 0, "compute_cap": 8.6}, {"index": 1, "compute_cap": 8.6}])}
     ada = {"measurements": dict(HW_3060["measurements"], gpus=[{"index": 0, "compute_cap": 8.9}])}

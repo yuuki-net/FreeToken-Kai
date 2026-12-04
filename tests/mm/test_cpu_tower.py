@@ -42,8 +42,9 @@ def _item(grid, *, hash=7, seed=0):
 
 
 def test_model_types_and_classes():
-    assert set(CPU_VISION_MODEL_TYPES) == {"qwen4_exp", "qwen3_5_moe", "qwen3_5"}
+    assert set(CPU_VISION_MODEL_TYPES) == {"qwen4_exp", "qwen4_moe", "qwen3_5_moe", "qwen3_5"}
     assert vision_model_class("qwen3_5_moe") is tmod.Qwen3_5MoeVisionModel
+    assert vision_model_class("qwen4_moe") is vision_model_class("qwen4_exp")  # one tower, two released names
     with pytest.raises(ValueError, match="no vision tower"):
         vision_model_class("qwen3_vl")
 
@@ -74,6 +75,36 @@ def test_the_tower_reads_the_shards_and_matches_the_hf_module(tmp_path, monkeypa
                         lambda *_a, **_k: SimpleNamespace(model_type="qwen3_5_moe", vision_config=_tiny_cfg()))
     tower = CpuVisionTower.from_checkpoint(str(tmp_path))
     ref.load_state_dict({k: v.float() for k, v in loaded.items()}, strict=True)
+    item = _item((1, 4, 6))
+    out = tower.encode(item.feature, item.grid_thw)
+    with torch.no_grad():
+        want = ref(item.feature.float(), grid_thw=torch.tensor([[1, 4, 6]])).pooler_output
+    assert out.dtype == torch.bfloat16 and tuple(out.shape) == (6, 32)
+    torch.testing.assert_close(out.float(), want, rtol=2e-2, atol=2e-2)
+
+
+def test_qwen4_moe_builds_the_flash_next_tower_from_the_raw_config(tmp_path):
+    """Qwen4-35B-A3B: transformers 5.18 has no qwen4_moe, so AutoConfig refuses the checkpoint; the
+    tower is the Flash-Next class, configured from the vision_config section of the raw config.json."""
+    qmod = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    vision = dict(depth=1, hidden_size=64, intermediate_size=128, num_heads=4, out_hidden_size=32,
+                  num_position_embeddings=16, deepstack_visual_indexes=[])
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen4_moe", "architectures": ["Qwen4MoeForConditionalGeneration"],
+        "text_config": {"model_type": "qwen4_moe_text"},
+        "vision_config": dict(vision, model_type="qwen4_moe_vision"),
+    }))
+    torch.manual_seed(0)
+    ref_cfg = qmod.Qwen4ExpVisionModel.config_class(**vision)
+    ref_cfg._attn_implementation = "sdpa"
+    ref = qmod.Qwen4ExpVisionModel(ref_cfg).eval()
+    state = {f"model.visual.{k}": v.to(torch.bfloat16) for k, v in ref.state_dict().items()}
+    safetensors_torch.save_file(state, str(tmp_path / "model-00001-of-00001.safetensors"))
+
+    CpuImageEncoder.for_checkpoint(str(tmp_path))  # the start-up check reads the same raw config
+    tower = CpuVisionTower.from_checkpoint(str(tmp_path))
+    assert isinstance(tower.model, qmod.Qwen4ExpVisionModel)
+    ref.load_state_dict({k: v.float() for k, v in load_prefixed_state(str(tmp_path)).items()}, strict=True)
     item = _item((1, 4, 6))
     out = tower.encode(item.feature, item.grid_thw)
     with torch.no_grad():

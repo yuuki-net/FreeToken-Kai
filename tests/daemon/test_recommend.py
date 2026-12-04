@@ -113,6 +113,19 @@ def test_measured_prefill_and_dense_flags(tmp_path, monkeypatch):
     assert f["--prefill-mixer-pieces"] == "2" and "--dense-quant" not in f
 
 
+def test_qwen4_35b_a3b_is_proposed_as_a_35b_a3b_not_as_flash_next(tmp_path, monkeypatch):
+    # model_type qwen4_moe: what follows from the architecture (the embedding table in RAM on a small card, the
+    # mixer pieces on one card) is proposed; what was measured on Flash-Next alone is not carried over
+    q4 = dict(GDN_MOE, model_type="qwen4_moe", max_position_embeddings=1048576, mtp_num_hidden_layers=1)
+    _host(monkeypatch, [("NVIDIA GeForce RTX 2060", 6, 7.5)], ram_gib=24, cores=12)
+    f = _flags(rec.recommend(_model(tmp_path, "Qwen4-35B-A3B", weight_gib=44, **q4)))
+    assert "--host-embedding" in f and f["--prefill-mixer-pieces"] == "2" and f["--mm-encoder-weights"] == "cpu"
+    assert "--dense-quant" not in f and "--spec-mtp" not in f
+    _host(monkeypatch, [("NVIDIA GeForce RTX 3060", 12, 8.6)] * 2, ram_gib=64, cores=8)
+    f = _flags(rec.recommend(str(tmp_path / "Qwen4-35B-A3B")))
+    assert "--dense-quant" not in f and "--spec-mtp" not in f and "--prefill-chunk-budget" not in f
+
+
 def test_no_pieces_for_a_qwen35_moe_split_across_cards(tmp_path, monkeypatch):
     # the pieces run on one GPU for qwen3_5_moe; only Flash-Next has them under --pp-size
     _host(monkeypatch, [("NVIDIA GeForce RTX 3060", 12, 8.6)] * 2, ram_gib=128, cores=16)
