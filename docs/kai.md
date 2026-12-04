@@ -524,11 +524,21 @@ and `--indexer-kv-dtype fp8` (the compressed index keys in 8 bits). What this fo
   `q8_0` / `q4_0` and bf16 pages and refuses `nvfp4`; with `--indexer-kv-dtype fp8` its entries
   carry the 8-bit index keys and are not read by a server started without it.
 
-**Checked without weights, not yet run.** Against the tensor table of
-`RadixArk/Qwen4-35B-A3B-NVFP4` (every name, shape and file size, zero data) the dense reader emits
-exactly the model's state dict, the CPU tower loads with `strict=True`, and the tokenizer's ids
-for the model card's example prompt match the card. No machine of this fork has served the
-real weights yet, so there are no speed, memory or `--spec-mtp` figures for it here.
+**Run so far: it answers on an RTX 2060, too slowly to use there.** `RadixArk/Qwen4-35B-A3B-NVFP4`
+(43.7 GiB: 18.4 of experts, 19.1 of PLE tables read from disk, 3.3 of dense weights) on the
+6 GB card with 24 GB of RAM, `--dtype float16`, hybrid, `--host-embedding`, 16k of context:
+
+- As released the dense weights are 4.80 GiB on the GPU and the cache plan does not fit. It
+  starts with `--dense-quant q8_0 --kv-cache-dtype q4_0 --memory-ratio 0.9`, leaving 0.3 GiB free.
+- Text in English and Japanese, a tool call, and the four-colour image probe through
+  `--mm-encoder-weights cpu` all answer correctly.
+- Decode is 3-10 tokens/s and prompt processing 3-7 tokens/s (1280-token chunks; a 3,500-token
+  prompt did not finish in nine minutes): the expert bank (17 GiB) and the rest of the server
+  fill the RAM, and 27 of the 40 layers decode on the CPU. Ornith-1.5-35B-A3B, whose dense
+  weights are 1.7 GiB, is the 35B-A3B for this card.
+
+Nothing has been measured on a 12 GB card yet, so there are no speed or `--spec-mtp` figures
+for it here.
 
 ## Speculative decoding with the checkpoint's MTP head (`--spec-mtp K`)
 
