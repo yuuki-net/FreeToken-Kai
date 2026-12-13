@@ -115,10 +115,16 @@ class Qwen4ExpDecoderLayer(BaseOP):
         contract as forward(): returns the residual and the MoE combine the next mix applies."""
         pending = _take(pending)
         if self.ple is not None:
+            # Kai: the combine and the PLE sum write into a residual of the layer's own. Out of place, the caller's
+            # residual stayed beside the combined one through the PLE forward: one residual per token more prefill
+            # transient than before #1017, which --prefill-chunk-budget turned into a narrower chunk
             if pending is not None:
-                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                hidden = self.attn_hyper_connection.combine(hidden, *pending, inplace=own)
                 pending = None
-            hidden = hidden + self.ple.forward(hidden, batch)
+                own = True
+            ple = self.ple.forward(hidden, batch)
+            hidden = hidden.add_(ple) if own else hidden + ple
+            del ple
             own = True
         hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending, inplace=own)
         own = own or pending is not None  # a combine made a residual of this layer's own
@@ -153,10 +159,16 @@ class Qwen4ExpDecoderLayer(BaseOP):
         """
         pending = _take(pending)
         if self.ple is not None:
+            # Kai: the combine and the PLE sum write into a residual of the layer's own. Out of place, the caller's
+            # residual stayed beside the combined one through the PLE forward: one residual per token more prefill
+            # transient than before #1017, which --prefill-chunk-budget turned into a narrower chunk
             if pending is not None:
-                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                hidden = self.attn_hyper_connection.combine(hidden, *pending, inplace=own)
                 pending = None
-            hidden = hidden + self.ple.forward(hidden, batch)
+                own = True
+            ple = self.ple.forward(hidden, batch)
+            hidden = hidden.add_(ple) if own else hidden + ple
+            del ple
             own = True
         hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending, inplace=own)
         own = own or pending is not None  # a combine made a residual of this layer's own

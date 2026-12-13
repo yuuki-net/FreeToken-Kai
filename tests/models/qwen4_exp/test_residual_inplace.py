@@ -4,7 +4,8 @@
 prefill made a new ``[T, hc*hidden]`` residual while the caller still held the old one, and the loop
 kept the layer before's MoE output alive through the whole next layer: 30 KiB per token more prefill
 transient on Qwen3.8-Flash-Next, which ``--prefill-chunk-budget`` turned into an 18% narrower chunk
-on an RTX 3060 pair (guides/88 §7). ``own`` / ``inplace`` and the one-item list hand-over undo that.
+on an RTX 3060 pair (guides/88 §7). ``own`` / ``inplace`` and the one-item list hand-over undo that,
+the PLE layer's combine and sum included (its out-of-place combine alone kept 20 KiB per token).
 Same kernels, same order of operations: the values must not move by a bit.
 """
 
@@ -152,3 +153,123 @@ def test_owned_chain_holds_no_more_than_one_residual():
     row = config.hidden_size * 2  # one bf16 [hidden] row
     saved = (upstream - owned) / LENGTH
     assert saved >= (config.qwen4_args.hc_count + 1) * row, (upstream / LENGTH / 1024, owned / LENGTH / 1024)
+
+
+def _full_model(hidden: int, experts: int):
+    """Qwen4ExpForCausalLM with 3 layers (PLE on layer 1, no QSA) and the GDN mixer stubbed, as test_skeleton builds it."""
+    from types import SimpleNamespace
+
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.layers import BaseOP, LinearReplicated
+    from freetoken.models.qwen4_exp import model as model_module
+    from freetoken.models.qwen4_exp.attention import TorchDenseQSAReference
+    from freetoken.models.qwen4_exp.config import parse_config
+    from freetoken.models.qwen4_exp.ple import GpuResidentTable
+    from freetoken.utils.torch_utils import torch_dtype
+
+    from .common import hash_constants, hf_config
+    from .test_skeleton import _fresh_ctx
+
+    class Stub(BaseOP):
+        def __init__(self, config, layer_id, prefix=""):
+            self.out_proj = LinearReplicated(config.hidden_size, config.hidden_size, has_bias=False)
+
+        def forward(self, x):
+            return self.out_proj.forward(x)
+
+    hf = hf_config(
+        num_layers=3, head_dim=64, num_kv=1, index_head_dim=64, index_heads=2, budget=16, hidden=hidden,
+        max_position=1 << 16, rope_theta=10000.0, hc_lowrank=256, ple_embed_dim=hidden, heads_per_ngram=8,
+        num_experts=experts, num_experts_per_tok=8, moe_intermediate_size=640, shared_expert_intermediate_size=640,
+    )
+    hf.model_type = "qwen4_exp"
+    config = parse_config(hf)
+    args = config.qwen4_args
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    build = model_module.build_linear_mixer
+    model_module.build_linear_mixer = Stub
+    try:
+        with torch.device(device), torch_dtype(dtype):
+            model = model_module.Qwen4ExpForCausalLM(config)
+    finally:
+        model_module.build_linear_mixer = build
+    fill_weights(model, 9, device)
+    multipliers, sizes, offsets = hash_constants(args)
+    rows = int((offsets.to(torch.int64) + sizes.to(torch.int64)).max())
+    gen = torch.Generator(device=device).manual_seed(10)
+    table = torch.randn(rows, args.ngram_head_dim, generator=gen, device=device, dtype=dtype) * 0.05
+    for ple in model.model.ple_layers:
+        ple.ple_embedding.layer_multipliers.copy_(multipliers)
+        ple.ple_embedding.ngram_heads_vocab_sizes.copy_(sizes)
+        ple.ple_embedding.ngram_heads_offsets.copy_(offsets)
+        ple.ple_embedding.attach_table(GpuResidentTable(table, dtype=dtype))
+    pool = LinearStatePool(config.linear_attention_group(), 4, dtype, device, slot_states=config.slot_states)
+    ctx = _fresh_ctx(attn_backend=TorchDenseQSAReference(config, 4, LENGTH + 8, device, dtype), linear_state_pool=pool)
+    ids = torch.randint(3, min(config.vocab_size, 200), (LENGTH,), dtype=torch.int64, generator=torch.Generator().manual_seed(4))
+
+    def batch():
+        req = SimpleNamespace(extend_len=LENGTH, cached_len=0, table_idx=1, linear_slot_idx=None, input_ids=ids)
+        positions = torch.arange(LENGTH, device=device)
+        last = torch.tensor([LENGTH - 1], device=device)
+        return SimpleNamespace(
+            padded_reqs=[req], reqs=[req], size=1, is_prefill=True, is_decode=False,
+            input_ids=ids.to(device), positions=positions, get_attn_positions=lambda: positions, mm_embeds=None,
+            features=None, attn_metadata=SimpleNamespace(get_last_indices=lambda bs: last[:bs]),
+        )
+
+    return model, ctx, batch
+
+
+def _upstream_layers(monkeypatch):
+    """Every layer as upstream wrote it: nothing owned, so each combine (and the PLE sum) makes a new residual."""
+    from freetoken.models.qwen4_exp.model import Qwen4ExpDecoderLayer
+
+    for name in ("forward", "forward_pieces"):
+        original = getattr(Qwen4ExpDecoderLayer, name)
+
+        def unowned(self, *args, _original=original, **kwargs):
+            kwargs["own"] = False
+            return _original(self, *args, **kwargs)
+
+        monkeypatch.setattr(Qwen4ExpDecoderLayer, name, unowned)
+
+
+@requires_cuda
+def test_full_model_with_ple_owned_equals_upstream(monkeypatch):
+    model, ctx, batch = _full_model(hidden=256, experts=8)
+    with ctx.forward_batch(b := batch()):
+        owned = model.forward().clone()
+    residual = model.model._last_residual.clone()
+    with monkeypatch.context() as m:
+        _upstream_layers(m)
+        with ctx.forward_batch(b := batch()):
+            upstream = model.forward().clone()
+    assert torch.equal(owned, upstream)
+    assert torch.equal(model.model._last_residual, residual)
+
+
+@requires_cuda
+def test_full_model_with_ple_holds_one_residual_less(monkeypatch):
+    """At Flash-Next's width the whole model's prefill transient (what --prefill-chunk-budget measures) is smaller
+    than upstream's by at least one residual per token (measured: 210.8 -> 190.8 KiB, 190.8 before the merge)."""
+    model, ctx, batch = _full_model(hidden=2560, experts=16)
+
+    def peak():
+        b = batch()
+        torch.cuda.synchronize()
+        held = torch.cuda.memory_allocated()
+        torch.cuda.reset_peak_memory_stats()
+        with ctx.forward_batch(b):
+            out = model.forward()
+        torch.cuda.synchronize()
+        del out
+        return torch.cuda.max_memory_allocated() - held
+
+    peak()  # warm
+    owned = peak()
+    with monkeypatch.context() as m:
+        _upstream_layers(m)
+        peak()
+        upstream = peak()
+    row = model.model.hc_count * 2560 * 2
+    assert (upstream - owned) / LENGTH >= row, (upstream / LENGTH / 1024, owned / LENGTH / 1024)

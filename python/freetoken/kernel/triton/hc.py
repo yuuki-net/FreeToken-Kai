@@ -245,7 +245,9 @@ def hc_combine(
     block_output: torch.Tensor,
     injection_logits: torch.Tensor,
     hc_count: int,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
+    """``out`` may be ``residual`` itself (Kai): each program reads its row and tile before it writes them."""
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -255,7 +257,9 @@ def hc_combine(
     assert block_output.stride(1) == 1
     assert injection_logits.stride(1) == 1
 
-    out = residual.new_empty(residual.shape)
+    if out is None:
+        out = residual.new_empty(residual.shape)
+    assert out.shape == residual.shape and out.dtype == residual.dtype and out.stride(1) == 1
     BLOCK_SIZE = 512
     _hc_combine_kernel[(N, triton.cdiv(hc_dim, BLOCK_SIZE))](
         block_output,

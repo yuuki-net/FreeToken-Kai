@@ -205,11 +205,11 @@ class GatedResidual(BaseOP):
             R = self._combine_torch(R, dense_output(pending[0]), pending[1])
         return (R, *self._mix_torch(R))
 
-    def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
-        """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""
+    def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor, inplace: bool = False) -> torch.Tensor:
+        """Inject the block output ``y [T, hidden]`` back into every stream of ``R``; ``inplace`` (Kai) writes it into ``R``, as ``mix`` does."""
         y = dense_output(y)
         if R.is_cuda:
-            return hc_combine(R, y, s, self.hc_count)
+            return hc_combine(R, y, s, self.hc_count, out=R if inplace else None)
         return self._combine_torch(R, y, s)
 
 
