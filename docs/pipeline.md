@@ -24,6 +24,23 @@ Models: Qwen3.8-Flash-Next (`qwen4_exp`), the Qwen3.5-MoE family (Qwen3.6-35B-A3
 Ornith-1.5-35B-A3B; `qwen3_5_moe`) and gpt-oss (`gpt_oss`). Others raise
 `NotImplementedError` at startup.
 
+## Upstream's `--tp-size` and `--pp-size`
+
+Upstream added tensor parallelism in 0.2.5 (`--tp-size`): every layer is split across the cards,
+the experts too, and the ranks all-reduce over NCCL. On Qwen3.8-Flash-Next it accepts (checked in
+`models/qwen4_exp/config.py` and `moe/split_experts.py`):
+
+- the NVFP4 safetensors original only (no GGUF, no FTW), with `--text-model-only`;
+- unquantized attention, GDN and shared-expert projections, embedding and LM head, so no
+  `--dense-quant fp8`;
+- offloaded experts (`--moe-strategy offload`, `hybrid` or `cpu`) in one non-GGUF format;
+- a 16-bit KV cache and no speculative decoding (`--spec-mtp` and the draft methods need `--tp 1`).
+
+`--pp-size` hands the residual stream over gloo, so it needs neither NCCL nor peer access, and it
+combines with everything above: the Q2_0 expert banks, `--dense-quant fp8`, `--spec-mtp`, a q8_0 /
+q4_0 KV cache and image input. The two cannot be combined (`--pp-size` and `--tp-size` cannot both
+be > 1). Which is faster for the same flags on two consumer cards has not been measured yet.
+
 ## How it works
 
 - `ft serve --pp-size 2 --gpu 0,1` starts one scheduler process per GPU, reusing the

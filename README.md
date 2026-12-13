@@ -9,7 +9,7 @@ how they trade against each other on your card. Now a benchmark in the browser m
 with the model, tries the settings one at a time, and hands you the fastest as a launch profile.
 
 > An unofficial fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken), merged
-> with upstream `main` at `6afb15f` (2026-12-04). Not affiliated with, endorsed by, or supported by
+> with upstream `main` at `c6c6d25` (2026-12-11). Not affiliated with, endorsed by, or supported by
 > FlashML. The license is unchanged (Apache-2.0).
 >
 > **Please keep questions and bug reports about this fork in this repository.** The FreeToken
@@ -114,9 +114,11 @@ starts on such a card too, but its first long prompt ran at 60 tok/s; the consol
 **Recommended** proposes the faster settings for such a card. See [docs/kai.md](docs/kai.md#running-qwen38-flash-next-on-one-rtx-3060-12-gb) for the
 command, what each flag is for, and how to get 262k (the vision tower moves to the CPU).
 
-**You have two GPUs and upstream will only use one.** See [docs/pipeline.md](docs/pipeline.md).
+**You have two GPUs.** See [docs/pipeline.md](docs/pipeline.md).
 `--pp-size 2` needs neither NCCL nor peer access, so it works on consumer boards where P2P is
-unavailable and on a card sitting in a chipset PCIe 4.0 x4 slot.
+unavailable and on a card sitting in a chipset PCIe 4.0 x4 slot. Upstream's own tensor parallelism
+(`--tp-size`, since 0.2.5) is a different tool with narrower conditions on Qwen3.8-Flash-Next; see
+[how the two differ](docs/pipeline.md#upstreams---tp-size-and---pp-size).
 
 **You have 64 GB of RAM and the model wants 128.** See [docs/bank-ram.md](docs/bank-ram.md).
 Read it before you conclude the design is slow: one `read_ahead_kb` setting outside the engine is
