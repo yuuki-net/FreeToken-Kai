@@ -10,7 +10,7 @@ for them; other checkpoints of the same architectures work too.
 | GLM-5.3-Flash | [RedHatAI/GLM-5.3-Flash-NVFP4](https://huggingface.co/RedHatAI/GLM-5.3-Flash-NVFP4) |
 | GLM-5.2 | [nvidia/GLM-5.2-NVFP4](https://huggingface.co/nvidia/GLM-5.2-NVFP4) |
 | GLM-4.7 | [nvidia/GLM-4.7-NVFP4](https://huggingface.co/nvidia/GLM-4.7-NVFP4) |
-| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) |
+| Qwen4-35B-A3B | [Qwen/Qwen4-35B-A3B-FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8), [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), [FlashML/Qwen4-35B-A3B-NVFP4](https://huggingface.co/FlashML/Qwen4-35B-A3B-NVFP4) |
 | Qwen3.8-Flash-Next | [Qwen/Qwen3.8-Flash-Next-FP8](https://huggingface.co/Qwen/Qwen3.8-Flash-Next-FP8), [RadixArk/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-Flash-Next-NVFP4), [nvidia/Qwen3.8-Flash-Next-NVFP4](https://huggingface.co/nvidia/Qwen3.8-Flash-Next-NVFP4) |
 | Qwen3.6 / Qwen3.5 MoE | [Qwen/Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-35B-A3B-FP8)), [nvidia/Qwen3.6-35B-A3B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-35B-A3B-NVFP4), [Qwen/Qwen3.5-35B-A3B](https://huggingface.co/Qwen/Qwen3.5-35B-A3B) ([-FP8](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8)) |
 | Qwen3.8 / Qwen3.6 dense | [Qwen/Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.8-27B-FP8)), [RadixArk/Qwen3.8-27B-NVFP4](https://huggingface.co/RadixArk/Qwen3.8-27B-NVFP4), [Qwen/Qwen3.6-27B](https://huggingface.co/Qwen/Qwen3.6-27B) ([-FP8](https://huggingface.co/Qwen/Qwen3.6-27B-FP8)), [nvidia/Qwen3.6-27B-NVFP4](https://huggingface.co/nvidia/Qwen3.6-27B-NVFP4) |
@@ -33,7 +33,7 @@ These llama.cpp architectures (`general.architecture`) are served:
 | GGUF architecture | Models |
 |---|---|
 | `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense |
-| `qwen4exp` | Qwen3.8-Flash-Next |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `qwen3moe`, `qwen3` | Qwen3 MoE and dense |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL |
 | `qwen2` | Qwen2, Qwen2.5 |
@@ -158,8 +158,8 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   authoritative model args are read from there.
 - A DeepSeek-V4 GGUF takes image input from the Vision-Exp text file paired with its
   `deepseek4v` mmproj; the text-only 0731 release has no image token and refuses the
-  mmproj. ggml-org's Vision-Exp text GGUF ships a chat template that renders no image
-  placeholder; serve unsloth's release for image requests.
+  mmproj. DeepSeek-V4 and V4.1 GGUFs render prompts with the family's chat encoder, not the
+  chat template in the file.
 - A DeepSeek-V4.1 GGUF (llama.cpp's `deepseek41` layout, such as
   [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF))
   serves text; its `deepseek41v` mmproj and DSpark draft are not read. The Engram tables

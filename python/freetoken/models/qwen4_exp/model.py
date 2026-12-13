@@ -5,21 +5,22 @@ The residual state is ``R [T, hc_count*hidden]`` end to end: the embedding is re
 its output back, and the top-level mixer collapses them once before ``lm_head``. There is no
 input/post layernorm and no final ``model.norm`` -- the hyper-connection norms are the only ones.
 
-Layer contract (frozen): ``forward(R [T, hc*hidden], batch) -> R' [T, hc*hidden]`` with an
-immediate combine::
+Layer contract: ``forward(R [T, hc*hidden], batch, pending) -> (R, (y, s))``. Each combine is
+left to the next mix, which applies it with its own norm (``layer.combine`` applies the last one)::
 
-    R  = R + ple(R, batch)                 # zero-based layer 1 only
-    x, s = attn_hc.mix(R); y = (GDN | QSA)(x); R = attn_hc.combine(R, y, s)
-    x, s = mlp_hc.mix(R);  y = MoE(x);        R = mlp_hc.combine(R, y, s)
+    R  = R + ple(R, batch)                 # zero-based layer 1 only, after the pending combine
+    R, x, s = attn_hc.mix(R, pending);  y = (GDN | QSA)(x)
+    R, x, s = mlp_hc.mix(R, (y, s));    y = MoE(x)
+    return R, (y, s)
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import try_get_pp_info
+from freetoken.distributed import get_parallel, try_get_pp_info
 from freetoken.layers import (
     BaseOP,
     Fp8VocabParallelEmbedding,
@@ -46,6 +47,7 @@ from freetoken.models.qwen3_vl.vision import Qwen3VLVisionModel, QwenVLVisionMix
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
 
 
@@ -77,6 +79,7 @@ class Qwen4ExpDecoderLayer(BaseOP):
         self, config: ModelConfig, layer_id: int, moe_layer_offset: int = 0, *, prefix: str = ""
     ) -> None:
         self._layer_id = layer_id
+        self._tp = get_parallel().tp
         self._is_linear = config.is_linear_layer(layer_id)
         if self._is_linear:
             self.linear_attn = build_linear_mixer(config, layer_id, f"{prefix}.linear_attn")
@@ -90,14 +93,28 @@ class Qwen4ExpDecoderLayer(BaseOP):
             PLELayer(config, layer_id, prefix=f"{prefix}.ple") if layer_id in config.qwen4_args.ple_layer_ids else None
         )
 
-    def forward_pieces(self, hidden: torch.Tensor, batch: Batch, pieces, ctx) -> torch.Tensor:
+    def forward_pieces(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        pieces,
+        ctx,
+        features: FeatureSink | None = None,
+        pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """forward() with the sequence mixer over consecutive pieces of the chunk and everything
         else -- PLE, both hyper-connection mix/combine, the MoE -- over all of it
         (models/prefill_pieces.py). PLE reads the chunk's own n-gram context and the
-        hyper-connections are per token, so only the mixer sees a piece at a time."""
+        hyper-connections are per token, so only the mixer sees a piece at a time. Same
+        contract as forward(): returns the residual and the MoE combine the next mix applies."""
         if self.ple is not None:
+            if pending is not None:
+                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        block_input, inject = self.attn_hyper_connection.mix(hidden)
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+        if features is not None:
+            features.layer_output(self._layer_id - 1, block_input)
         outs = []
         for start, end, piece in pieces:
             x = block_input[start:end]
@@ -105,22 +122,41 @@ class Qwen4ExpDecoderLayer(BaseOP):
                 outs.append(
                     self.linear_attn.forward(x) if self._is_linear else self.self_attn.forward(x, piece)
                 )
-        hidden = self.attn_hyper_connection.combine(hidden, torch.cat(outs), inject)
-        block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (torch.cat(outs), inject))
+        output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
+        return hidden, (output, inject)
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, hidden: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        features: FeatureSink | None = None,
+        pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Return the residual and this layer's MoE ``(y, s)`` combine, which the next mix applies; ``pending`` is the one of the layer before.
+
+        ``features`` takes this layer's attention mix as the tap of the layer before.
+        """
         if self.ple is not None:
+            if pending is not None:
+                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        block_input, inject = self.attn_hyper_connection.mix(hidden)
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+        if features is not None:
+            features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
             block_output = self.self_attn.forward(block_input, batch)
-        hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
-        block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
+        return hidden, (output, inject)
+
+    def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Apply the MoE combine that ``forward`` returns."""
+        return self.mlp_hyper_connection.combine(hidden, *pending)
 
 
 class Qwen4ExpMTP(BaseOP):
@@ -185,13 +221,14 @@ class Qwen4ExpMTP(BaseOP):
         fe = self.fc_embedding.forward(e)
         r = fh + fe.repeat(1, self.hc_count)
         pieces = getattr(batch, "prefill_pieces", None)
+        layer = self.layers.op_list[0]
         if pieces is not None and pieces[-1][1] == t:
-            return self.layers.op_list[0].forward_pieces(r, batch, pieces, get_global_ctx())
-        return self.layers.op_list[0].forward(r, batch)
+            return layer.combine(*layer.forward_pieces(r, batch, pieces, get_global_ctx()))
+        return layer.combine(*layer.forward(r, batch))
 
     def mix(self, residual: torch.Tensor) -> torch.Tensor:
         """Collapse the head's residual streams into the lm_head input ``[T, hidden]``."""
-        return self.hyper_connection_mixer.mix(residual)[0]
+        return self.hyper_connection_mixer.mix(residual)[1]
 
     def to_head(self, h: torch.Tensor) -> torch.Tensor:
         """The engine's common draft-head seam: the head output -> the lm_head input."""
@@ -205,6 +242,7 @@ class Qwen4ExpModel(BaseOP):
 
     def __init__(self, config: ModelConfig, *, prefix: str = "model") -> None:
         self.hc_count = config.qwen4_args.hc_count
+        self.tap_via_attn_mix = config.qwen4_args.dflash_tap_via_attn_mix
         pp = try_get_pp_info()
         start, end = (0, config.num_layers) if pp is None else (pp.start, pp.end)
         self._pp_first = start == 0
@@ -247,6 +285,8 @@ class Qwen4ExpModel(BaseOP):
             if self._pp_last
             else None
         )
+        # Kai's --spec-mtp head reads the final residual (set by Qwen4ExpForCausalLM)
+        self.keep_residual = False
         # Indices, not layer objects: the offload-cache walk (iter_offload_moe_layers) visits
         # every tuple on the model, so a second reference would attach each MoE layer twice.
         self._local_ids = tuple(range(start, end))
@@ -301,14 +341,23 @@ class Qwen4ExpModel(BaseOP):
         # upstream's drafts (--speculative-algorithm) read chosen layers' outputs; one process only
         features = getattr(batch, "features", None)
         wanted = features.wanted_layers if features is not None else ()
+        if self.tap_via_attn_mix:
+            assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
+        # each layer leaves its MoE combine to the next layer's mix (upstream #1017): ``pending``
+        pending = None
         for i in self._local_ids:
+            layer = layers[i]
+            tap = features if self.tap_via_attn_mix and i - 1 in wanted else None
             if pieces is not None:
-                hidden = layers[i].forward_pieces(hidden, batch, pieces, ctx)
+                hidden, pending = layer.forward_pieces(hidden, batch, pieces, ctx, tap, pending)
             else:
-                hidden = layers[i].forward(hidden, batch)
-            if i in wanted:
+                hidden, pending = layer.forward(hidden, batch, tap, pending)
+            if i in wanted and not self.tap_via_attn_mix:
+                hidden, pending = layer.combine(hidden, pending), None
                 features.layer_output(i, hidden, num_streams=self.hc_count)
             if dbg is not None:
+                if pending is not None:
+                    hidden, pending = layer.combine(hidden, pending), None
                 dbg.append((i, hidden.detach().clone()))
         if meta is not None and meta.is_verify:
             # upstream's verify batch (--speculative-algorithm): the commit rolls the context by
@@ -319,14 +368,19 @@ class Qwen4ExpModel(BaseOP):
             # single writer: the layers only read the context, so a second PLE layer's
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
+        last = layers[self._local_ids[-1]]
+        if pending is not None and (not self._pp_last or self.keep_residual or features is not None):
+            # the stream that crosses to the next pipeline rank, the --spec-mtp head's input and
+            # a draft's features are the residual with the last combine applied
+            hidden, pending = last.combine(hidden, pending), None
         if not self._pp_last:
             return hidden
         # the MTP draft head reads the final residual streams (before the mixer)
         self._last_residual = hidden
         if features is not None:
-            # upstream's draft reads the residual streams before the final mix
+            # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        return self.hyper_connection_mixer.mix(hidden, pending)[1]
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
@@ -349,6 +403,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
             )
             if self.model.embed_tokens is not None:
                 self.mtp._embed_ref = self.model.embed_tokens
+            self.model.keep_residual = True
         if not self.model.pp_last:
             self.lm_head = None
         else:
@@ -475,7 +530,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
     def prefill_group_next_token(self, hidden: torch.Tensor) -> int:
         """The target's greedy token after a grouped chunk's last row, from its final residual
         streams (the draft head's successor id where the next prompt token is not known yet)."""
-        x = self.model.hyper_connection_mixer.mix(hidden[-1:])[0]
+        x = self.model.hyper_connection_mixer.mix(hidden[-1:])[1]
         return int(self.lm_head.logits(x).argmax(dim=-1).item())
 
     def set_last_hidden(self, hidden: torch.Tensor) -> None:
@@ -493,6 +548,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
         ctx = get_global_ctx()
         layers = m.layers.op_list
         hiddens = [c.hidden for c in chunks]
+        pendings = [None] * len(chunks)
         # one staged expert layer serves every chunk of the group, so the offload cache must not
         # clear its staging buffers at each chunk's last layer; it clears them once, after the group
         cache = getattr(ctx, "moe_offload_cache", None)
@@ -504,9 +560,13 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                     ctx.prefill_group_continuation = k > 0
                     with ctx.forward_batch(c.batch):
                         if c.pieces is not None:
-                            hiddens[k] = layers[i].forward_pieces(hiddens[k], c.batch, c.pieces, ctx)
+                            hiddens[k], pendings[k] = layers[i].forward_pieces(
+                                hiddens[k], c.batch, c.pieces, ctx, None, pendings[k]
+                            )
                         else:
-                            hiddens[k] = layers[i].forward(hiddens[k], c.batch)
+                            hiddens[k], pendings[k] = layers[i].forward(hiddens[k], c.batch, None, pendings[k])
+            last = layers[m._local_ids[-1]]
+            hiddens = [h if p is None else last.combine(h, p) for h, p in zip(hiddens, pendings)]
         finally:
             ctx.prefill_group_continuation = False
             if cache is not None:

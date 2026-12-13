@@ -271,9 +271,11 @@ def test_layer_by_layer_equals_one_chunk_per_forward(pieces):
         batch = chunk_batch(1, start, end)
         with fixture.ctx.forward_batch(batch):
             p = plan(batch)
-            R = R0[start:end]
+            R, pending = R0[start:end], None
             for layer_id in (0, 3):
-                R = layers[layer_id].forward_pieces(R, batch, p, fixture.ctx) if p else layers[layer_id].forward(R, batch)
+                layer = layers[layer_id]
+                R, pending = layer.forward_pieces(R, batch, p, fixture.ctx, pending=pending) if p else layer.forward(R, batch, pending=pending)
+            R = layers[3].combine(R, pending)
         ref.append(R)
 
     # the same chunks grouped, request in row / slot 2: metadata and pieces built chunk by chunk

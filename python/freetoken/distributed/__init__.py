@@ -1,4 +1,9 @@
-from .impl import DistributedCommunicator, destroy_distributed, enable_pynccl_distributed
+from .impl import (
+    DistributedImpl,
+    PyNCCLDistributedImpl,
+    TorchDistributedImpl,
+    create_pynccl_impl,
+)
 from .info import (
     DistributedInfo,
     PipelineInfo,
@@ -11,6 +16,19 @@ from .info import (
     try_get_tp_info,
     try_get_world_info,
 )
+from .plan import (
+    SINGLE_GROUP,
+    ParallelGroup,
+    ParallelState,
+    ShardSpec,
+    collect_shard_specs,
+    destroy_parallel_state,
+    get_parallel,
+    parallel_state,
+    set_parallel_state,
+    shard_weights,
+    try_get_parallel,
+)
 
 __all__ = [
     "DistributedInfo",
@@ -22,8 +40,20 @@ __all__ = [
     "try_get_pp_info",
     "try_get_world_info",
     "pp_layer_range",
-    "enable_pynccl_distributed",
-    "DistributedCommunicator",
+    "DistributedImpl",
+    "TorchDistributedImpl",
+    "PyNCCLDistributedImpl",
+    "create_pynccl_impl",
     "try_get_tp_info",
-    "destroy_distributed",
+    "ParallelGroup",
+    "ParallelState",
+    "SINGLE_GROUP",
+    "set_parallel_state",
+    "get_parallel",
+    "try_get_parallel",
+    "destroy_parallel_state",
+    "parallel_state",
+    "ShardSpec",
+    "collect_shard_specs",
+    "shard_weights",
 ]

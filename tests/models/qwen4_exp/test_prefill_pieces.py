@@ -188,16 +188,18 @@ def test_decoder_layers_in_pieces_equal_whole(n):
 
     whole_batch = _prefill_batch(fixture, 1, LENGTH)
     with fixture.ctx.forward_batch(whole_batch):
-        R = R0
+        R, pending = R0, None
         for layer in layers:
-            R = layer.forward(R, whole_batch)
+            R, pending = layer.forward(R, whole_batch, pending=pending)
+        R = layers[-1].combine(R, pending)
     whole = R
 
     batch = _prefill_batch(fixture, 2, LENGTH)
     with fixture.ctx.forward_batch(batch):
         pieces = plan_prefill_pieces(batch, n, fixture.backend, fixture.device, pool)
         assert pieces is not None and batch.prefill_pieces is pieces
-        R = R0
+        R, pending = R0, None
         for layer in layers:
-            R = layer.forward_pieces(R, batch, pieces, fixture.ctx)
+            R, pending = layer.forward_pieces(R, batch, pieces, fixture.ctx, pending=pending)
+        R = layers[-1].combine(R, pending)
     assert torch.equal(R, whole)

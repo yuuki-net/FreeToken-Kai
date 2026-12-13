@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.attention import _dequant_tile
+from freetoken.kernel.triton.bf16_linear import pdl_enabled
 from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
 from freetoken.kvcache.format import NONE, KVFormat
 from freetoken.utils import init_logger
@@ -183,6 +184,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     indices_ptr,
     block_table_ptr,
     token_to_req_ptr,
+    positions_ptr,
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
@@ -222,6 +224,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_M: tl.constexpr,
     BLOCK_N: tl.constexpr,
     KV_FMT: tl.constexpr,
+    USE_PDL: tl.constexpr,
+    BOUNDED: tl.constexpr,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
@@ -229,6 +233,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     split_id = tl.program_id(2)
     request = tl.load(token_to_req_ptr + row)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
 
     head_offsets = tl.arange(0, BLOCK_M)
     dim_offsets = tl.arange(0, HEAD_DIM)
@@ -248,9 +254,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
-    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits; BOUNDED trims to each row's live prefix.
+    if BOUNDED:
+        live_cols = tl.minimum(tl.maximum(tl.load(positions_ptr + row), 0) + 1, TOPK)
+        live_tiles = (live_cols + BLOCK_N - 1) // BLOCK_N
+        split_tile_start = split_id * live_tiles // NUM_SPLITS
+        split_tile_end = (split_id + 1) * live_tiles // NUM_SPLITS
+    else:
+        split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+        split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -438,6 +450,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
             partial_lse,
             mask=head_offsets < GROUP_SIZE,
         )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -452,12 +466,15 @@ def _qsa_merge_splitk_kernel(
     NUM_QUERY_HEADS: tl.constexpr,
     NUM_SPLITS: tl.constexpr,
     BLOCK_SPLITS: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ) -> None:
     row = tl.program_id(0).to(tl.int64)
     head = tl.program_id(1)
     split_offsets = tl.arange(0, BLOCK_SPLITS)
     dim_offsets = tl.arange(0, HEAD_DIM)
     split_mask = split_offsets < NUM_SPLITS
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     lse = tl.load(
         partial_lse_ptr + (split_offsets.to(tl.int64) * num_rows + row) * NUM_QUERY_HEADS + head,
         mask=split_mask,
@@ -482,6 +499,8 @@ def _qsa_merge_splitk_kernel(
         output_ptr + row * stride_output_row + head * stride_output_head + dim_offsets,
         merged,
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def qsa_sparse_paged_attention(
@@ -498,6 +517,7 @@ def qsa_sparse_paged_attention(
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches.
 
@@ -518,6 +538,12 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA indices must have one row per query")
     if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2:
         raise ValueError("QSA sparse attention metadata has invalid shapes")
+    if positions is not None and (
+        positions.dtype != torch.int32
+        or positions.shape != (q.shape[0],)
+        or positions.stride(0) != 1
+    ):
+        raise ValueError("QSA positions must be one contiguous int32 value per query row")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
     head_dim = q.shape[2]
@@ -617,6 +643,9 @@ def qsa_sparse_paged_attention(
         target_splits,
     )
     forced = _forced_prefill_profile() if base_programs > 512 else None
+    pdl = pdl_enabled()
+    # upstream #1022: trim each row's split tiles to its live prefix of the selection
+    positions_arg = positions if positions is not None else token_to_req
     for block_n, target_splits, partial_warps, num_stages in _profile_ladder(
         key, block_n, target_splits, partial_warps, forced
     ):
@@ -653,6 +682,7 @@ def qsa_sparse_paged_attention(
                 logical_indices,
                 block_table,
                 token_to_req,
+                positions_arg,
                 partial_output,
                 partial_lse,
                 out,
@@ -692,8 +722,11 @@ def qsa_sparse_paged_attention(
                 BLOCK_M=block_m,
                 BLOCK_N=block_n,
                 KV_FMT=kv_format.name,
+                USE_PDL=pdl,
+                BOUNDED=positions is not None,
                 num_warps=partial_warps,
                 num_stages=num_stages,
+                **({"launch_pdl": True} if pdl else {}),
             )
         except _OUT_OF_RESOURCES as exc:
             # Nothing has run: Triton raises this from _init_handles, while it loads the
@@ -726,8 +759,10 @@ def qsa_sparse_paged_attention(
         NUM_QUERY_HEADS=q.shape[1],
         NUM_SPLITS=num_splits,
         BLOCK_SPLITS=triton.next_power_of_2(num_splits),
+        USE_PDL=pdl,
         num_warps=2,
         num_stages=1,
+        **({"launch_pdl": True} if pdl else {}),
     )
     return out
 

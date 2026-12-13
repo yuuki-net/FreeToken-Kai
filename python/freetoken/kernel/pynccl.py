@@ -5,13 +5,12 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from freetoken.env import ENV
 
-from .utils import load_aot
+from .jit import host
 
 if TYPE_CHECKING:
     from abc import abstractmethod
 
     import torch
-    from tvm_ffi import Module
 
     class PyNCCLCommunicator:
         @abstractmethod
@@ -26,19 +25,20 @@ else:
 
 
 @functools.cache
-def _load_nccl_module() -> Module:
-    # TODO(ROCm): NCCL -> RCCL migration for multi-GPU tensor parallelism on AMD.
-    return load_aot("pynccl", cuda_files=["pynccl.cu"], extra_ldflags=["-lnccl"])
-
-
-@functools.cache
 def _get_pynccl_wrapper_cls():
     import tvm_ffi
 
-    @tvm_ffi.register_object("freetoken.NCCLWrapper")
-    class PyNCCLImpl(tvm_ffi.Object):
-        def __init__(self, *args):
-            self.__ffi_init__(*args)
+    host()  # loading _host registers freetoken.NCCLWrapper
+    try:
+
+        @tvm_ffi.register_object("freetoken.NCCLWrapper")
+        class PyNCCLImpl(tvm_ffi.Object):
+            def __init__(self, *args):
+                self.__ffi_init__(*args)
+
+    except ValueError as e:
+        # TODO(ROCm): NCCL -> RCCL migration for multi-GPU tensor parallelism on AMD.
+        raise RuntimeError("this build of freetoken has no PyNCCL; run with --disable-pynccl") from e
 
     return PyNCCLImpl
 
@@ -54,11 +54,11 @@ def init_pynccl(
 
     max_size_bytes = min(max_size_bytes, ENV.PYNCCL_MAX_BUFFER_SIZE.value)
 
-    module = _load_nccl_module()
     cls = _get_pynccl_wrapper_cls()
+    host().load_nccl()  # open libnccl on every rank before the broadcast, so a bad NCCL fails all ranks the same way
 
     if tp_rank == 0:
-        id_list = [module.create_nccl_uid()]
+        id_list = [host().create_nccl_uid()]
         torch.distributed.broadcast_object_list(
             id_list,
             src=0,

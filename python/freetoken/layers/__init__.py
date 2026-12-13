@@ -15,6 +15,7 @@ from .embedding import (
     VocabParallelEmbedding,
 )
 from .linear import (
+    LinearColParallel,
     LinearColParallelMerged,
     LinearOProj,
     LinearQKVMerged,
@@ -49,6 +50,7 @@ __all__ = [
     "HostEmbedding",
     "ParallelLMHead",
     "Fp8VocabParallelEmbedding",
+    "LinearColParallel",
     "LinearColParallelMerged",
     "LinearRowParallel",
     "LinearOProj",

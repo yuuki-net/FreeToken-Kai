@@ -8,7 +8,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from freetoken.distributed import DistributedInfo
-from freetoken.utils import init_logger
+from freetoken.utils import init_logger, limit_torch_threads
 
 if TYPE_CHECKING:
     from .args import ServerArgs
@@ -146,6 +146,7 @@ def _run_scheduler(args: ServerArgs, ack_queue: mp.Queue[str]) -> None:
             # would otherwise push onto a queue nobody reads for the server's lifetime.
             set_progress_sink(None)
 
+        limit_torch_threads()
         if args.silent_output:
             logging.disable(logging.INFO)
 
@@ -218,6 +219,7 @@ def launch_server(
             kwargs={
                 "detach": detach,
                 "tokenizer_path": server_args.model_path,
+                "tokenizer_mode": server_args.tokenizer_mode,
                 "addr": server_args.zmq_detokenizer_addr,
                 "backend_addr": server_args.zmq_backend_addr,
                 "frontend_addr": server_args.zmq_frontend_addr,
@@ -238,6 +240,7 @@ def launch_server(
                 kwargs={
                     "detach": detach,
                     "tokenizer_path": server_args.model_path,
+                    "tokenizer_mode": server_args.tokenizer_mode,
                     "addr": server_args.zmq_tokenizer_addr,
                     "backend_addr": server_args.zmq_backend_addr,
                     "frontend_addr": server_args.zmq_frontend_addr,

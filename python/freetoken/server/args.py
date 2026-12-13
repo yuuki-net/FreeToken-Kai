@@ -9,8 +9,9 @@ from typing import List, Tuple
 import torch
 from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.distributed import DistributedInfo
+from freetoken.engine.config import MAMBA_SSM_CACHE_DTYPES
 from freetoken.scheduler import SchedulerConfig
-from freetoken.utils import init_logger
+from freetoken.utils import float_dtype_name, init_logger
 
 logger = init_logger(__name__)
 
@@ -62,6 +63,8 @@ class ServerArgs(SchedulerConfig):
     shell_mode: bool = False
     served_model_name: str | None = None
     tool_call_parser: str = "llama3"
+    # How chat prompts are rendered: "hf", "dsv4", "dsv41" or "qwen4" (see tokenizer/renderers); parse_args resolves "auto" once
+    tokenizer_mode: str = "auto"
     # Reasoning parser that splits <think> reasoning from content for OpenAI
     # responses. None disables it (default for models without a reasoning protocol).
     reasoning_parser: str | None = None
@@ -253,8 +256,14 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        # Qwen4 (HF qwen4_moe, GGUF Qwen4MoeGGUFForCausalLM) before the qwen4exp model_type it shares with Qwen3.8-Flash
+        if "qwen4_moe" in marker or "qwen4moe" in marker:
+            return "qwen4"
+        # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
+        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
+        if "qwen4" in marker:
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -302,8 +311,13 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        # Qwen4 (HF qwen4_moe, GGUF Qwen4MoeGGUFForCausalLM) before the qwen4exp model_type it shares with Qwen3.8-Flash
+        if "qwen4_moe" in marker or "qwen4moe" in marker:
+            return "qwen4"
+        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
+        if "qwen4" in marker:
+            return "qwen4"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
         if "glm" in marker:
@@ -334,10 +348,11 @@ def parse_args(
 
     parser.add_argument(
         "--dtype",
-        type=str,
+        type=float_dtype_name,
         default="auto",
         choices=["auto", "float16", "bfloat16", "float32"],
-        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models.",
+        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models. "
+        "fp16, bf16 and fp32 are accepted too.",
     )
 
     parser.add_argument(
@@ -632,10 +647,21 @@ def parse_args(
 
     parser.add_argument(
         "--indexer-kv-dtype",
-        type=str,
+        type=float_dtype_name,
         default=ServerArgs.indexer_kv_dtype,
-        choices=["auto", "bf16", "fp8"],
-        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype.",
+        choices=["auto", "bfloat16", "fp8"],
+        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype. bf16 is accepted for bfloat16.",
+    )
+
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype",
+        type=float_dtype_name,
+        default=ServerArgs.mamba_ssm_cache_dtype,
+        choices=MAMBA_SSM_CACHE_DTYPES,
+        help="Storage dtype of the linear-attention (GDN / KDA) recurrent (SSM) state; the conv state stays in --dtype. "
+        "Default: $FREETOKEN_MAMBA_SSM_DTYPE, else float32; the checkpoint's mamba_ssm_dtype is not read. bfloat16 and "
+        "float16 halve the state memory and its decode traffic, at some precision cost on long outputs. fp32, bf16 and fp16 "
+        "are accepted too.",
     )
 
     parser.add_argument(
@@ -796,6 +822,17 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--tokenizer-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "hf", "dsv4", "dsv41", "qwen4"],
+        help=(
+            "How chat prompts become token ids. 'hf' renders the chat template; 'dsv4', 'dsv41' "
+            "and 'qwen4' use that family's chat encoder. 'auto' picks the encoder for DeepSeek-V4, DeepSeek-V4.1 "
+            "and Qwen4 checkpoints (HF or GGUF), else hf. An encoder of another family is rejected."
+        ),
+    )
+    parser.add_argument(
         "--tool-call-parser",
         type=str,
         default="auto",
@@ -805,6 +842,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -826,13 +864,13 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
             "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )
@@ -1283,7 +1321,7 @@ def parse_args(
         default=ServerArgs.moe_cpu_threads,
         help=(
             "Number of CPU worker threads for --moe-strategy cpu decode experts. "
-            "0 = auto (physical cores)."
+            "0 = auto (physical cores, fewer under a cgroup CPU quota)."
         ),
     )
 
@@ -1317,6 +1355,17 @@ def parse_args(
             "step's misses (perfect overlap; needs the `ft bench bw` row of the layer's kind, "
             "from `ft bench bw --model <checkpoint>`, else 1). "
             "0 = never fetch (all misses on CPU); large = behaves like plain offload."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-host-pool",
+        choices=["numa", "rank"],
+        default=ServerArgs.moe_host_pool,
+        help=(
+            "With --tp N where the routed experts split (DeepSeek-V4, GLM-5.3): 'rank' (default) keeps a host bank and "
+            "a CPU pool per GPU, each on its GPU's node; 'numa' keeps one host copy of the expert slices of each NUMA "
+            "node's GPUs, bound to that node and shared by them, and one CPU expert pool per node computing it."
         ),
     )
 
@@ -1585,6 +1634,15 @@ def parse_args(
         kwargs["served_model_name"] = (
             os.path.basename(os.path.normpath(kwargs["model_path"])) or kwargs["model_path"]
         )
+
+    from freetoken.tokenizer.renderers import resolve_tokenizer_mode
+
+    resolved_mode = resolve_tokenizer_mode(kwargs["model_path"])
+    if kwargs["tokenizer_mode"] == "auto":
+        kwargs["tokenizer_mode"] = resolved_mode
+    elif kwargs["tokenizer_mode"] not in ("hf", resolved_mode):
+        # another family's encoder would render prompts this checkpoint and its parsers do not speak
+        parser.error(f"--tokenizer-mode {kwargs['tokenizer_mode']} does not fit this checkpoint, which uses {resolved_mode}; use auto or hf")
 
     if kwargs["tool_call_parser"] == "auto":
         kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"])

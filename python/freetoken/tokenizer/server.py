@@ -145,6 +145,7 @@ def tokenize_worker(
     model_source: str = "huggingface",
     ack_queue: mp.Queue[str] | None = None,
     mm: MultimodalConfig | None = None,
+    tokenizer_mode: str = "auto",
 ) -> None:
     send_backend = ZmqPushQueue(backend_addr, create=False, encoder=BaseBackendMsg.encoder)
     send_frontend = ZmqPushQueue(frontend_addr, create=False, encoder=BaseFrontendMsg.encoder)
@@ -159,7 +160,7 @@ def tokenize_worker(
     from .tokenize import TokenizeManager
 
     mm_processor = get_mm_processor(tokenizer_path, mm)
-    tokenize_manager = TokenizeManager(tokenizer, mm_processor)
+    tokenize_manager = TokenizeManager(tokenizer, mm_processor, tokenizer_mode=tokenizer_mode)
     image_encoder = None
     if mm_processor is not None and mm is not None and mm.encoder_weights == "cpu":
         from freetoken.mm.cpu_tower import CpuImageEncoder
