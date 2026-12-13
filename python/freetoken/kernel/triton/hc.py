@@ -349,7 +349,9 @@ def hc_combine_norm(
     norm_weight: torch.Tensor,
     eps: float,
     hc_count: int,
+    out: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
+    """``out`` may be ``residual`` itself (Kai): each program reads its row and stream before it writes them."""
     N, DIM = residual.shape
     assert DIM % hc_count == 0
     hc_dim = DIM // hc_count
@@ -361,7 +363,9 @@ def hc_combine_norm(
     assert norm_weight.is_contiguous()
     assert norm_weight.numel() in (hc_dim, DIM)
 
-    out = residual.new_empty(residual.shape)
+    if out is None:
+        out = residual.new_empty(residual.shape)
+    assert out.shape == residual.shape and out.dtype == residual.dtype and out.stride(1) == 1
     y = residual.new_empty(residual.shape)
     BLOCK_SIZE = 512
     _hc_combine_norm_kernel[(N, hc_count)](

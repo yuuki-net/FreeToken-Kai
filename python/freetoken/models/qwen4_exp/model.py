@@ -72,6 +72,11 @@ def build_linear_mixer(config: ModelConfig, layer_id: int, prefix: str) -> BaseO
     )
 
 
+def _take(pending):
+    """Kai: ``pending`` handed over in a one-item list (emptied here), or as is."""
+    return pending.pop() if isinstance(pending, list) else pending
+
+
 class Qwen4ExpDecoderLayer(BaseOP):
     """One decoder layer over the hyper-connection streams (see the module docstring for the flow)."""
 
@@ -101,18 +106,23 @@ class Qwen4ExpDecoderLayer(BaseOP):
         ctx,
         features: FeatureSink | None = None,
         pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+        own: bool = False,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """forward() with the sequence mixer over consecutive pieces of the chunk and everything
         else -- PLE, both hyper-connection mix/combine, the MoE -- over all of it
         (models/prefill_pieces.py). PLE reads the chunk's own n-gram context and the
         hyper-connections are per token, so only the mixer sees a piece at a time. Same
         contract as forward(): returns the residual and the MoE combine the next mix applies."""
+        pending = _take(pending)
         if self.ple is not None:
             if pending is not None:
                 hidden = self.attn_hyper_connection.combine(hidden, *pending)
                 pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+            own = True
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending, inplace=own)
+        own = own or pending is not None  # a combine made a residual of this layer's own
+        pending = None  # applied: the layer before's MoE output is not kept through this layer
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
         outs = []
@@ -122,7 +132,7 @@ class Qwen4ExpDecoderLayer(BaseOP):
                 outs.append(
                     self.linear_attn.forward(x) if self._is_linear else self.self_attn.forward(x, piece)
                 )
-        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (torch.cat(outs), inject))
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (torch.cat(outs), inject), inplace=own)
         output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
         return hidden, (output, inject)
 
@@ -133,24 +143,31 @@ class Qwen4ExpDecoderLayer(BaseOP):
         batch: Batch,
         features: FeatureSink | None = None,
         pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+        own: bool = False,
     ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
         """Return the residual and this layer's MoE ``(y, s)`` combine, which the next mix applies; ``pending`` is the one of the layer before.
 
-        ``features`` takes this layer's attention mix as the tap of the layer before.
+        ``features`` takes this layer's attention mix as the tap of the layer before. ``own`` (Kai): the caller has no
+        further use for ``hidden``, so the combines may write into it (``HyperConnection.mix``'s ``inplace``). ``pending``
+        may come as a one-item list, which the layer empties, so that the caller holds no reference to it.
         """
+        pending = _take(pending)
         if self.ple is not None:
             if pending is not None:
                 hidden = self.attn_hyper_connection.combine(hidden, *pending)
                 pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
+            own = True
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending, inplace=own)
+        own = own or pending is not None  # a combine made a residual of this layer's own
+        pending = None  # applied: the layer before's MoE output is not kept through this layer
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
             block_output = self.self_attn.forward(block_input, batch)
-        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject), inplace=own)
         output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
         return hidden, (output, inject)
 
@@ -345,16 +362,23 @@ class Qwen4ExpModel(BaseOP):
             assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
         # each layer leaves its MoE combine to the next layer's mix (upstream #1017): ``pending``
         pending = None
+        # Kai: a layer may write the residual it is handed (``own``) once it is the one the layer before returned; not
+        # the rank's input (the embedding, a received stream) and not one handed to a draft's features
+        own = False
         for i in self._local_ids:
             layer = layers[i]
             tap = features if self.tap_via_attn_mix and i - 1 in wanted else None
+            # handed over in a list the layer empties: the loop holds no reference while the layer runs
+            handed, pending = [pending], None
             if pieces is not None:
-                hidden, pending = layer.forward_pieces(hidden, batch, pieces, ctx, tap, pending)
+                hidden, pending = layer.forward_pieces(hidden, batch, pieces, ctx, tap, handed, own=own)
             else:
-                hidden, pending = layer.forward(hidden, batch, tap, pending)
+                hidden, pending = layer.forward(hidden, batch, tap, handed, own=own)
+            own = True
             if i in wanted and not self.tap_via_attn_mix:
                 hidden, pending = layer.combine(hidden, pending), None
                 features.layer_output(i, hidden, num_streams=self.hc_count)
+                own = False
             if dbg is not None:
                 if pending is not None:
                     hidden, pending = layer.combine(hidden, pending), None
@@ -559,12 +583,15 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 for k, c in enumerate(chunks):
                     ctx.prefill_group_continuation = k > 0
                     with ctx.forward_batch(c.batch):
+                        handed, pendings[k] = [pendings[k]], None
                         if c.pieces is not None:
                             hiddens[k], pendings[k] = layers[i].forward_pieces(
-                                hiddens[k], c.batch, c.pieces, ctx, None, pendings[k]
+                                hiddens[k], c.batch, c.pieces, ctx, None, handed, own=i != m._local_ids[0]
                             )
                         else:
-                            hiddens[k], pendings[k] = layers[i].forward(hiddens[k], c.batch, None, pendings[k])
+                            hiddens[k], pendings[k] = layers[i].forward(
+                                hiddens[k], c.batch, None, handed, own=i != m._local_ids[0]
+                            )
             last = layers[m._local_ids[-1]]
             hiddens = [h if p is None else last.combine(h, p) for h, p in zip(hiddens, pendings)]
         finally:

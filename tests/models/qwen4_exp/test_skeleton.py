@@ -656,8 +656,8 @@ def test_decoder_stack_prefill_and_decode(monkeypatch, model_type):
     seen, taps = {}, {}
 
     def record(name, fn):
-        def wrapped(*args):
-            out = fn(*args)
+        def wrapped(*args, **kwargs):  # Kai: the model loop passes own= to the layer
+            out = fn(*args, **kwargs)
             seen.setdefault(name, out)
             return out
         return wrapped

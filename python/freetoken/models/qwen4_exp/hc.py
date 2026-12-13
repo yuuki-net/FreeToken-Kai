@@ -157,7 +157,7 @@ class GatedResidual(BaseOP):
                 self._fused = dict(w_down=w_down[0], down_scale=w_down[1], w_up=w_up[0], up_scale=w_up[1], w_inject=w_inject[0])
         return self._fused
 
-    def _mix_kernel(self, R: torch.Tensor, pending):
+    def _mix_kernel(self, R: torch.Tensor, pending, inplace: bool = False):
         weights = self.mix_weights()
         if weights is not None and R.shape[0] <= hc_mix.MAX_TOKENS:
             pending, shared = split_shared_output(pending)
@@ -165,7 +165,10 @@ class GatedResidual(BaseOP):
                 R, self.hc_norm.weight, eps=self.hc_norm.eps, hc=self.hc_count, lowrank=self.lowrank, pending=pending, shared=shared, **weights
             )
         if pending is not None:
-            R, rn = hc_combine_norm(R, dense_output(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+            R, rn = hc_combine_norm(
+                R, dense_output(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count,
+                out=R if inplace else None,
+            )
         else:
             rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         lora, s = self._down(rn)
@@ -188,11 +191,16 @@ class GatedResidual(BaseOP):
         return out.flatten(-2).to(R.dtype)
 
     def mix(
-        self, R: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor] | None = None
+        self, R: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor] | None = None, inplace: bool = False
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-        """Apply the ``pending`` ``(y, s)`` combine of the block before, then return ``(R, x, s)``: the residual, the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
+        """Apply the ``pending`` ``(y, s)`` combine of the block before, then return ``(R, x, s)``: the residual, the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine).
+
+        ``inplace`` (Kai): the caller has no further use for ``R``, so a prefill-sized combine is written into it instead of
+        a new ``[T, hc*hidden]``. Without it the deferred combine of #1017 holds one more residual per token than the
+        immediate combine did, and ``--prefill-chunk-budget`` solves a narrower chunk from the larger transient.
+        """
         if R.is_cuda:
-            return self._mix_kernel(R, pending)
+            return self._mix_kernel(R, pending, inplace)
         if pending is not None:
             R = self._combine_torch(R, dense_output(pending[0]), pending[1])
         return (R, *self._mix_torch(R))
