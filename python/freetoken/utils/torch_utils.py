@@ -94,7 +94,33 @@ def aux_stream(index: int = 0) -> torch.cuda.Stream:
     stream = _aux_streams.get(index)
     if stream is None:
         stream = _aux_streams[index] = torch.cuda.Stream()
+        _warm_blas_workspace(stream)
     return stream
+
+
+def _warm_blas_workspace(stream: torch.cuda.Stream) -> None:
+    """Kai: make ``stream``'s cuBLAS workspace now, outside any CUDA graph.
+
+    torch keeps one cuBLAS workspace per (handle, stream) and makes it at the stream's first GEMM. For an aux stream
+    that first GEMM is inside the first graph capture (``maybe_run_parallel`` only goes parallel while capturing), so
+    the workspace (8 MiB) lands in that graph's private pool as a 20 MiB segment nothing else can use: measured +22 MiB
+    of graph memory per process at Flash-Next widths, independent of the layer count. Under ``--pp-size`` that is VRAM
+    the boot-time prefill chunk is solved against, so the chunk narrows (guides/88 §7.8). Made here, the workspace is an
+    ordinary allocation, counted with the weights before the expert cache is sized, and its segment's rest stays usable.
+    """
+    import torch
+
+    if torch.cuda.is_current_stream_capturing():
+        return
+    device = torch.device("cuda", torch.cuda.current_device())
+    a = torch.zeros(16, 16, dtype=torch.bfloat16, device=device)
+    bias = torch.zeros(16, dtype=torch.bfloat16, device=device)
+    a.record_stream(stream)
+    bias.record_stream(stream)
+    with torch.cuda.stream(stream):
+        torch.mm(a, a)
+        torch.addmm(bias, a, a)  # the cuBLASLt path, where torch gives Lt its own workspace
+    stream.synchronize()
 
 
 def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
