@@ -39,7 +39,22 @@ the experts too, and the ranks all-reduce over NCCL. On Qwen3.8-Flash-Next it ac
 `--pp-size` hands the residual stream over gloo, so it needs neither NCCL nor peer access, and it
 combines with everything above: the Q2_0 expert banks, `--dense-quant fp8`, `--spec-mtp`, a q8_0 /
 q4_0 KV cache and image input. The two cannot be combined (`--pp-size` and `--tp-size` cannot both
-be > 1). Which is faster for the same flags on two consumer cards has not been measured yet.
+be > 1).
+
+On two RTX 3060 12 GB cards (one in a chipset PCIe 4.0 x4 slot) under WSL2, with the same flags
+for both (NVFP4 original, `--text-model-only`, no dense quantization, no `--spec-mtp`, 16-bit KV
+cache, `hybrid`, 32k context), decode was the same and prompt processing was 44% faster with
+`--pp-size`:
+
+| | decode tok/s | prompt processing tok/s (2 runs) |
+|---|---|---|
+| `--tp-size 2` | 21.1 | 387 / 397 |
+| `--pp-size 2` | 21.1 | 571 / 571 |
+
+Under `--tp-size 2` the CPU expert executor got 2 threads per rank, and `ft bench bw` had no row
+for the split 2560x320 experts, so the share fetched over PCIe fell back to a fixed 1. Neither is
+the fastest setup on these cards: `--pp-size 2` with `--dense-quant fp8` and `--spec-mtp` decodes at
+26 tok/s on NVFP4 and 38.5 tok/s on the Q2_0 banks, and `--tp-size` cannot take those flags.
 
 ## How it works
 
