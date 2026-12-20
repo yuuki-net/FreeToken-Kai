@@ -277,27 +277,31 @@ PREPARE_CASES = {
 }
 
 
-def norm_rope_reference(x, weight, eps, cos, sin, round_norm):
+def norm_rope_reference(x, weight, eps, cos, sin, round_norm, dtype=torch.bfloat16):
     """Zero-centered RMSNorm then NeoX rope on the first ``2 * half`` dims, fp32; cos / sin ``[rows, half]`` broadcast over heads."""
     x = x.float()
     y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * (weight.float() + 1.0)
     if round_norm:
-        y = y.to(torch.bfloat16).float()
+        y = y.to(dtype).float()
     half = cos.shape[-1]
     lo, hi = y[..., :half], y[..., half : 2 * half]
     return torch.cat((lo * cos - hi * sin, hi * cos + lo * sin, y[..., 2 * half :]), dim=-1)
 
 
-def index_codes_reference(x, fp8):
-    x = x.to(torch.bfloat16)
+def index_codes_reference(x, fp8, dtype=torch.bfloat16):
+    x = x.to(dtype)
     return x.float().clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8) if fp8 else x
 
 
 def assert_within_one_step(got, want):
-    """Equal up to one rounding step of the stored type (bf16 or e4m3 codes)."""
-    bits = torch.int16 if got.dtype == torch.bfloat16 else torch.uint8
+    """Equal up to one rounding step of the stored type (bf16, fp16 or e4m3 codes)."""
+    bits = torch.int16 if got.dtype in (torch.bfloat16, torch.float16) else torch.uint8
     diff = (got.contiguous().view(bits).int() - want.contiguous().view(bits).int()).abs()
-    assert not (diff > 1).any(), f"{int((diff > 1).sum())} values off by more than one step"
+    off = diff > 1
+    if got.dtype == torch.float16 and got.numel():
+        # a tie in the pre-rope rounding moves the value by one step of the un-rotated row, several steps of a small rotated one
+        off &= (got.float() - want.float()).abs() > torch.finfo(torch.float16).eps * want.float().abs().max()
+    assert not off.any(), f"{int(off.sum())} values off by more than one step"
 
 
 @requires_cuda
@@ -306,13 +310,25 @@ def assert_within_one_step(got, want):
 @pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-index", "fp8-index"])
 @pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head", "nvfp4"])
 def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
+    _check_prepare(case, mrope, index_fp8, kv_format, torch.bfloat16)
+
+
+@requires_cuda
+@pytest.mark.parametrize("case", list(PREPARE_CASES))
+@pytest.mark.parametrize("mrope", [False, True], ids=["rope", "mrope"])
+def test_prepare_in_fp16_matches_the_unfused_path(case, mrope):
+    """``--dtype float16`` (Turing): the same launch rounds and stores in fp16."""
+    _check_prepare(case, mrope, False, "none", torch.float16)
+
+
+def _check_prepare(case, mrope, index_fp8, kv_format, dtype):
     """The fused prepare against a torch transcription of the unfused ops it replaced: copies, two norms, rope, store_kv, compress, index norm+rope, ring store."""
     from freetoken.kernel.triton.kv_rows import store_kv_rows
     from freetoken.kernel.triton.qsa import qsa_prepare, qsa_store_rows
     from freetoken.kvcache.format import KV_FORMATS
 
     lens, starts, ring_capacity = PREPARE_CASES[case]
-    device, dtype = torch.device("cuda"), torch.bfloat16
+    device = torch.device("cuda")
     gen = torch.Generator(device=device).manual_seed(len(case) * 7 + mrope + 2 * index_fp8)
     num_q, num_kv, dim, index_heads, rotary, eps = 4, 2, 256, 4, 64, 1e-6
     rows, num_reqs, slots, max_pos = sum(lens), len(lens), 16 * 1024, 8192
@@ -380,9 +396,9 @@ def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
     q_cs = q_rope if mrope else cos_sin[positions.long()]
     cos, sin = q_cs[:, None, : rotary // 2], q_cs[:, None, rotary // 2 :]
     qg = qkv.view(rows, num_q + num_kv, 2 * dim)[:, :num_q]
-    q_ref = norm_rope_reference(qg[..., :dim], q_w, eps, cos, sin, True).to(dtype)
+    q_ref = norm_rope_reference(qg[..., :dim], q_w, eps, cos, sin, True, dtype).to(dtype)
     kv = qkv[:, 2 * num_q * dim :].view(rows, 2, num_kv, dim)
-    k_ref = norm_rope_reference(kv[:, 0], k_w, eps, cos, sin, True).to(dtype)
+    k_ref = norm_rope_reference(kv[:, 0], k_w, eps, cos, sin, True, dtype).to(dtype)
     v_rows = kv[:, 1].reshape(rows, -1)
     assert_within_one_step(q, q_ref)
     assert_within_one_step(k_rows, k_ref.reshape(rows, -1))
@@ -398,7 +414,7 @@ def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
 
     # index queries
     iq_ref = norm_rope_reference(index_q, iq_w, eps, cos, sin, False)
-    assert_within_one_step(q_index, index_codes_reference(iq_ref, index_fp8))
+    assert_within_one_step(q_index, index_codes_reference(iq_ref, index_fp8, dtype))
 
     # compressed keys: members before this forward come from the ring as it was before the call
     k_cs = k_rope if mrope else cos_sin[(positions.long() - RATIO + 1).clamp_min(0)]
@@ -416,7 +432,7 @@ def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
                 acc += ring[int(table_idx[req]), member % ring_capacity].float()
         pooled[row] = (acc / RATIO).to(dtype).float()
     slab_ref = index_codes_reference(
-        norm_rope_reference(pooled, ik_w, eps, k_cs[:, : rotary // 2], k_cs[:, rotary // 2 :], False), index_fp8
+        norm_rope_reference(pooled, ik_w, eps, k_cs[:, : rotary // 2], k_cs[:, rotary // 2 :], False), index_fp8, dtype
     )
     closing = out_loc % RATIO == RATIO - 1
     assert_within_one_step(slab_out[cmp_rows[closing].long()], slab_ref[closing])

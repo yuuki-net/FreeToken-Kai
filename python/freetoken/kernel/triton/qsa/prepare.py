@@ -42,14 +42,24 @@ def rope_operands(row_ptr, dims, ROTARY_HALF: tl.constexpr):
 
 
 @triton.jit
-def norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D: tl.constexpr, ROUND_NORM: tl.constexpr):
+def to_half(x, F16: tl.constexpr):
+    """Round to the model dtype: bf16, or fp16 where bf16 has no tensor cores (Turing runs ``--dtype float16``)."""
+    if F16:
+        out = x.to(tl.float16)
+    else:
+        out = x.to(tl.bfloat16)
+    return out
+
+
+@triton.jit
+def norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D: tl.constexpr, ROUND_NORM: tl.constexpr, F16: tl.constexpr):
     rrms = tl.rsqrt(tl.sum(x * x, axis=-1, keep_dims=True) / D + eps)
     y = x * rrms * weight
     y_partner = x_partner * rrms * weight_partner
     if ROUND_NORM:
-        # QSAAttentionInputs rounds the normed q/k to bf16 before the rope
-        y = y.to(tl.bfloat16).to(tl.float32)
-        y_partner = y_partner.to(tl.bfloat16).to(tl.float32)
+        # QSAAttentionInputs rounds the normed q/k to the model dtype before the rope
+        y = to_half(y, F16).to(tl.float32)
+        y_partner = to_half(y_partner, F16).to(tl.float32)
     return tl.where(in_rotary, y * cos + sign * y_partner * sin, y)
 
 
@@ -62,10 +72,10 @@ def store_fp4_row(x, dst, scale_dst, D: tl.constexpr):
 
 
 @triton.jit
-def index_codes(x, OUT_FP8: tl.constexpr):
-    out = x.to(tl.bfloat16)
+def index_codes(x, OUT_FP8: tl.constexpr, F16: tl.constexpr):
+    out = to_half(x, F16)
     if OUT_FP8:
-        # keep the bf16 rounding: the codes must equal an e4m3 cast of the bf16 rows
+        # keep the rounding: the codes must equal an e4m3 cast of the model-dtype rows
         out = e4m3_codes(tl.clamp(out.to(tl.float32), -448.0, 448.0))
     return out
 
@@ -128,6 +138,7 @@ def qsa_prepare_kernel(
     HAS_ROPE_ROWS: tl.constexpr,
     STORE_RING: tl.constexpr,
     USE_PDL: tl.constexpr,
+    F16: tl.constexpr,
 ):
     """Program (t, u): u < NUM_Q is q head u, u == NUM_Q all K/V heads, u == NUM_Q + 1 the indexer."""
     t = tl.program_id(0)
@@ -149,9 +160,9 @@ def qsa_prepare_kernel(
             src = qkv_row + unit * (2 * D)
             x = tl.load(src + dims).to(tl.float32)
             x_partner = tl.load(src + partner).to(tl.float32)
-            q = norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D, True)
+            q = norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D, True, F16)
             out = t.to(tl.int64) * (NUM_Q * D) + unit * D + dims
-            tl.store(q_out_ptr + out, q.to(tl.bfloat16))
+            tl.store(q_out_ptr + out, to_half(q, F16))
             tl.store(gate_out_ptr + out, tl.load(src + D + dims))
         else:
             weight = tl.load(k_norm_ptr + dims).to(tl.float32) + 1.0
@@ -162,7 +173,7 @@ def qsa_prepare_kernel(
                 src = qkv_row + (2 * NUM_Q + head) * D
                 x = tl.load(src + dims).to(tl.float32)
                 x_partner = tl.load(src + partner).to(tl.float32)
-                k = norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D, True).to(tl.bfloat16)
+                k = to_half(norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, eps, D, True, F16), F16)
                 v = tl.load(src + NUM_KV * D + dims)
                 if KV_FMT == "none":
                     dst = slot * stride_kv_slot + head * stride_kv_head + dims
@@ -213,9 +224,9 @@ def qsa_prepare_kernel(
     q_rows = index_q_ptr + t.to(tl.int64) * stride_index_q_row + heads[:, None] * stride_index_q_head
     x = tl.load(q_rows + dims[None, :]).to(tl.float32)
     x_partner = tl.load(q_rows + partner[None, :]).to(tl.float32)
-    q = norm_rope(x, x_partner, q_weight[None, :], q_weight_partner[None, :], cos[None, :], sin[None, :], sign[None, :], in_rotary[None, :], index_eps, INDEX_D, False)
+    q = norm_rope(x, x_partner, q_weight[None, :], q_weight_partner[None, :], cos[None, :], sin[None, :], sign[None, :], in_rotary[None, :], index_eps, INDEX_D, False, F16)
     q_out = q_index_ptr + t.to(tl.int64) * (INDEX_HEADS * INDEX_D) + heads[:, None] * INDEX_D + dims[None, :]
-    tl.store(q_out, index_codes(q, INDEX_FP8))
+    tl.store(q_out, index_codes(q, INDEX_FP8, F16))
 
     # A group can span the pending ring (older members) and this forward's raw rows; members are summed in order, as the unfused compress did.
     acc = tl.zeros((INDEX_D,), dtype=tl.float32)
@@ -231,13 +242,13 @@ def qsa_prepare_kernel(
         ring = ring_base + (member % RING) * stride_ring_row
         acc += tl.where(use_raw, tl.load(raw + dims, mask=raw_ok, other=0.0).to(tl.float32), tl.load(ring + dims, mask=ring_ok, other=0.0).to(tl.float32))
         acc_partner += tl.where(use_raw, tl.load(raw + partner, mask=raw_ok, other=0.0).to(tl.float32), tl.load(ring + partner, mask=ring_ok, other=0.0).to(tl.float32))
-    pooled = (acc / RATIO).to(tl.bfloat16).to(tl.float32)
-    pooled_partner = (acc_partner / RATIO).to(tl.bfloat16).to(tl.float32)
+    pooled = to_half(acc / RATIO, F16).to(tl.float32)
+    pooled_partner = to_half(acc_partner / RATIO, F16).to(tl.float32)
     # NOTE: norm the key in the [INDEX_HEADS, INDEX_D] query tile; a 1-D tile sums the squares in another order and moves slab values by 1 ulp
     pooled = tl.broadcast_to(pooled[None, :], (INDEX_HEADS, INDEX_D))
     pooled_partner = tl.broadcast_to(pooled_partner[None, :], (INDEX_HEADS, INDEX_D))
-    k = norm_rope(pooled, pooled_partner, k_weight[None, :], k_weight_partner[None, :], k_cos[None, :], k_sin[None, :], sign[None, :], in_rotary[None, :], index_eps, INDEX_D, False)
-    tl.store(slab_ptr + cmp_row * stride_slab_row + dims[None, :] + heads[:, None] * 0, index_codes(k, INDEX_FP8), mask=heads[:, None] == 0)
+    k = norm_rope(pooled, pooled_partner, k_weight[None, :], k_weight_partner[None, :], k_cos[None, :], k_sin[None, :], sign[None, :], in_rotary[None, :], index_eps, INDEX_D, False, F16)
+    tl.store(slab_ptr + cmp_row * stride_slab_row + dims[None, :] + heads[:, None] * 0, index_codes(k, INDEX_FP8, F16), mask=heads[:, None] == 0)
 
     if STORE_RING:
         if ring_row >= 0:
@@ -289,7 +300,7 @@ def qsa_prepare(
     head_dim = q_norm_weight.numel()
     index_heads, index_dim = q_index.shape[1:]
     rotary_dim = cos_sin.shape[1]
-    assert qkv.dtype == index_q.dtype == index_k.dtype == torch.bfloat16, "qsa_prepare rounds and stores in bf16"
+    assert qkv.dtype == index_q.dtype == index_k.dtype and qkv.dtype in (torch.bfloat16, torch.float16), "qsa_prepare rounds and stores in bf16 or fp16"
     assert qkv.shape[1] == 2 * (num_q_heads + num_kv_heads) * head_dim and qkv.stride(1) == 1
     assert head_dim & (head_dim - 1) == 0 and index_dim & (index_dim - 1) == 0 and index_heads & (index_heads - 1) == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= min(head_dim, index_dim) and cos_sin.stride(1) == 1
@@ -334,6 +345,7 @@ def qsa_prepare(
         HAS_ROPE_ROWS=q_rope is not cos_sin,
         STORE_RING=store_ring,
         USE_PDL=pdl,
+        F16=qkv.dtype == torch.float16,
         num_warps=2,
         **({"launch_pdl": True} if pdl else {}),
     )
