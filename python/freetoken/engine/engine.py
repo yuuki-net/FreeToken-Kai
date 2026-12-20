@@ -968,6 +968,8 @@ class Engine:
             )
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
+        # two: overlap scheduling launches the next prefill before the previous one is drained
+        self.prefill_started_events = itertools.cycle([torch.cuda.Event(enable_timing=True) for _ in range(2)])
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
@@ -985,6 +987,8 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
+        # before the placement's meta-device build, whose attention layers make their rotary tables
+        set_rope_device(self.device)
         # the routed experts split across the TP ranks, their input all-reduced by attention
         self.split_experts = (
             self._place_experts(config)
@@ -993,7 +997,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         if self.spec_k > 0 and config.pp_is_last and getattr(self.model, "mtp", None) is None:
@@ -2835,6 +2838,9 @@ class Engine:
         deferred = self._maybe_defer_prefill(batch)
         if deferred is not None:
             return deferred
+        if batch.is_prefill and not batch.spec_verify:
+            batch.prefill_started = next(self.prefill_started_events)
+            batch.prefill_started.record(self.stream)
         if batch.mm_gather_plan and self.encoder_cache is not None:
             self._run_mm_encoder(batch)
         # upstream's speculative decoding: its draft reads this prefill's features
@@ -2931,7 +2937,7 @@ class Engine:
             for req in batch.reqs:
                 req.complete_one()
 
-        copy_done_event = torch.cuda.Event()
+        copy_done_event = torch.cuda.Event(enable_timing=batch.is_prefill)
         if pp is not None and not pp.is_last:
             # not the head: hand the residual stream on, then take the tokens the last rank
             # sampled (the scheduler on every rank feeds them into the next step)

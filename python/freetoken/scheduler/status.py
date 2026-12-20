@@ -14,7 +14,6 @@ class SchedulerStatusReporter:
     decode_log_interval: int = 40
     # --moe-collect-stats: one more line per decode log line (the stats since the previous one), or None to skip
     moe_stats: Callable[[], str | None] | None = None
-    _last_prefill_time: float = field(init=False)
     _last_decode_time: float = field(init=False)
     _decode_forward_count: int = field(default=0, init=False)
     _decode_generated_tokens: int = field(default=0, init=False)
@@ -37,7 +36,6 @@ class SchedulerStatusReporter:
 
     def __post_init__(self) -> None:
         now = self.clock()
-        self._last_prefill_time = now
         self._last_decode_time = now
         self._last_spec_time = now
         self.decode_log_interval = max(1, self.decode_log_interval)
@@ -55,9 +53,11 @@ class SchedulerStatusReporter:
         swa_tokens: tuple[int, int] | None = None,
         spec_accepted: int | None = None,
         generated: int | None = None,
+        prefill_s: float = 0.0,
     ) -> None:
         """``spec_accepted``: tokens a --spec-mtp window committed; ``generated``: tokens an
-        upstream verify step committed, None meaning one per request."""
+        upstream verify step committed, None meaning one per request; ``prefill_s``: seconds a
+        prefill batch ran on the GPU."""
         if spec_accepted is not None:
             self._report_spec(
                 spec_accepted,
@@ -77,6 +77,7 @@ class SchedulerStatusReporter:
                 kv_total_pages=kv_total_pages,
                 mamba_slots=mamba_slots,
                 swa_tokens=swa_tokens,
+                prefill_s=prefill_s,
             )
         else:
             self._report_decode(
@@ -106,10 +107,8 @@ class SchedulerStatusReporter:
         kv_total_pages: int,
         mamba_slots: tuple[int, int] | None = None,
         swa_tokens: tuple[int, int] | None = None,
+        prefill_s: float,
     ) -> None:
-        now = self.clock()
-        gap = now - self._last_prefill_time
-        self._last_prefill_time = now
         # Read the schedule-time snapshot: by report time the forward's complete_one() has
         # advanced each req's cached_len to device_len, so reading the reqs here would log
         # decode-state values (#new-token == #reqs, #cached-token == full prompt).
@@ -117,7 +116,7 @@ class SchedulerStatusReporter:
         cached_tokens = batch.log_cached_tokens
         self.total_prefill_new_tokens += new_tokens
         self.total_prefill_cached_tokens += cached_tokens
-        input_throughput = new_tokens / gap if gap > 0 else 0.0
+        input_throughput = new_tokens / prefill_s if prefill_s > 0 else 0.0
         self.log(
             f"Prefill batch, "
             f"#new-seq: {len(batch.reqs)}, "

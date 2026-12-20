@@ -546,6 +546,9 @@ class Scheduler(SchedulerIOMixin):
             swa_tokens=swa_tokens,
             spec_accepted=spec_accepted,
             generated=generated,
+            # GPU time: under overlap the host drains the previous batch only after this forward is launched
+            # (None on a --spec-mtp verify window and on a chunk --pp-prefill-group holds)
+            prefill_s=batch.prefill_started.elapsed_time(copy_done) / 1e3 if batch.prefill_started is not None else 0.0,
         )
         self.send_result(reply)
 
