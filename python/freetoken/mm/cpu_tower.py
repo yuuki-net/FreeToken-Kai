@@ -37,6 +37,14 @@ _VISION_CLASSES = {
 }
 CPU_VISION_MODEL_TYPES = tuple(_VISION_CLASSES)
 
+# a GGUF's registry key (gguf/config.py) -> the HF model_type whose tower its mmproj holds
+_GGUF_MODEL_TYPES = {
+    "Qwen4ExpGGUFForCausalLM": "qwen4_exp",
+    "Qwen4MoeGGUFForCausalLM": "qwen4_moe",
+    "Qwen3_5MoeGGUFForCausalLM": "qwen3_5_moe",
+    "Qwen3_5GGUFForCausalLM": "qwen3_5",
+}
+
 
 def vision_model_class(model_type: str):
     """The transformers vision tower class for ``model_type`` (ValueError if there is none here)."""
@@ -53,10 +61,22 @@ def vision_model_class(model_type: str):
 def load_prefixed_state(model_path: str, prefixes: Iterable[str] = VISUAL_PREFIXES) -> Dict[str, torch.Tensor]:
     """Every checkpoint tensor under one of ``prefixes`` (prefix stripped), read from the
     safetensors shards on the CPU: through ``model.safetensors.index.json`` when present, else by
-    scanning every shard header."""
+    scanning every shard header. A GGUF model's tower comes from its mmproj file."""
     from safetensors import safe_open
 
+    from freetoken.models.gguf.reader import gguf_config_source
+
     prefixes = tuple(prefixes)
+    if (gguf_src := gguf_config_source(model_path)) is not None:
+        from freetoken.models.gguf.mmproj import find_mmproj
+        from freetoken.models.qwen3_vl.gguf import iter_mmproj_weights
+
+        if (mmproj := find_mmproj(gguf_src)) is None:
+            raise FileNotFoundError(f"no vision mmproj for {model_path}")
+        return {
+            next(name[len(p):] for p in prefixes if name.startswith(p)): t
+            for name, t in iter_mmproj_weights(mmproj) if name.startswith(prefixes)
+        }
     index_path = os.path.join(model_path, "model.safetensors.index.json")
     by_shard: Dict[str, List[str]] = {}
     if os.path.isfile(index_path):
@@ -84,8 +104,23 @@ def load_prefixed_state(model_path: str, prefixes: Iterable[str] = VISUAL_PREFIX
 
 def _checkpoint_config(model_path: str) -> Any:
     """The checkpoint's config: transformers' own class, or the raw config.json when the installed
-    transformers does not know the model_type (the engine's own fallback, utils/hf.py)."""
+    transformers does not know the model_type (the engine's own fallback, utils/hf.py).
+
+    A GGUF carries no config.json: its vision_config is the one its mmproj gives. AutoConfig must not
+    see the path, since it reads whatever file it is given as JSON text, i.e. the whole model."""
     from transformers import AutoConfig
+
+    from freetoken.models.gguf.reader import gguf_config_source
+
+    if gguf_config_source(model_path) is not None:
+        from freetoken.utils.hf import RawConfigShim, cached_load_hf_config
+
+        shim = cached_load_hf_config(model_path)
+        arch = shim.architectures[0]
+        data = {"model_type": _GGUF_MODEL_TYPES.get(arch, arch)}
+        if (vision := getattr(shim, "vision_config", None)) is not None:
+            data["vision_config"] = vision if isinstance(vision, dict) else vision.to_dict()
+        return RawConfigShim(data)
 
     try:
         return AutoConfig.from_pretrained(model_path)

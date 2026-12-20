@@ -113,6 +113,43 @@ def test_qwen4_moe_builds_the_flash_next_tower_from_the_raw_config(tmp_path):
     torch.testing.assert_close(out.float(), want, rtol=2e-2, atol=2e-2)
 
 
+def test_a_gguf_model_takes_its_tower_from_the_mmproj(monkeypatch):
+    """A GGUF path never reaches AutoConfig (it would read the whole model file as JSON text): the
+    config is the one the mmproj gives, the weights are the mmproj's."""
+    qmod = pytest.importorskip("transformers.models.qwen4_exp.modeling_qwen4_exp")
+    from freetoken.utils.hf import RawConfigShim
+
+    vision = dict(depth=1, hidden_size=64, intermediate_size=128, num_heads=4, out_hidden_size=32,
+                  num_position_embeddings=16, deepstack_visual_indexes=[])
+    torch.manual_seed(0)
+    ref_cfg = qmod.Qwen4ExpVisionModel.config_class(**vision)
+    ref_cfg._attn_implementation = "sdpa"
+    ref = qmod.Qwen4ExpVisionModel(ref_cfg).eval()
+    shim = SimpleNamespace(architectures=["Qwen4MoeGGUFForCausalLM"], vision_config=RawConfigShim(vision))
+
+    def refuse(*_a, **_k):
+        raise AssertionError("AutoConfig was given a GGUF")
+
+    monkeypatch.setattr("transformers.AutoConfig.from_pretrained", refuse)
+    monkeypatch.setattr("freetoken.models.gguf.reader.gguf_config_source", lambda p: p)
+    monkeypatch.setattr("freetoken.utils.hf.cached_load_hf_config", lambda p: shim)
+    monkeypatch.setattr("freetoken.models.gguf.mmproj.find_mmproj", lambda p: "mmproj")
+    monkeypatch.setattr("freetoken.models.qwen3_vl.gguf.iter_mmproj_weights",
+                        lambda m: ((f"visual.{k}", v.clone()) for k, v in ref.state_dict().items()))
+    CpuImageEncoder.for_checkpoint("m.gguf")
+    tower = CpuVisionTower.from_checkpoint("m.gguf")
+    assert isinstance(tower.model, qmod.Qwen4ExpVisionModel)
+    item = _item((1, 4, 6))
+    with torch.no_grad():
+        want = ref(item.feature.float(), grid_thw=torch.tensor([[1, 4, 6]])).pooler_output
+    torch.testing.assert_close(tower.encode(item.feature, item.grid_thw), want.to(torch.bfloat16))
+
+    monkeypatch.setattr("freetoken.utils.hf.cached_load_hf_config",
+                        lambda p: SimpleNamespace(architectures=["Qwen4MoeGGUFForCausalLM"]))
+    with pytest.raises(ValueError, match="no vision_config"):
+        CpuImageEncoder.for_checkpoint("m.gguf")  # no mmproj beside the file
+
+
 class _CountingTower:
     def __init__(self):
         self.calls = 0
