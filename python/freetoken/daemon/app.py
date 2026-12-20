@@ -628,12 +628,14 @@ def build_app(
 
         @app.post("/tune/start", dependencies=auth)
         async def tune_start(body: TuneBody):
-            from freetoken.webui.models import resolve_model
+            from freetoken.webui.models import is_gguf, resolve_model
 
             try:
                 model = resolve_model(body.model)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail=str(exc))
+            if is_gguf(model):  # it starts from the recommendation, which a GGUF has none of
+                raise HTTPException(status_code=400, detail="the benchmark measures checkpoint folders, not GGUF models")
             if not manager.status().get("running"):
                 # a serve this manager did not start holds the GPU and cannot be stopped from here
                 doc = await run(proxy_pool, probe.health, default_serve_port)

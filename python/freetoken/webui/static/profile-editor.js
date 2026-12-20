@@ -344,6 +344,7 @@ const FTProfileEditor = (() => {
     $("#pe-recommend", d).onclick = async () => {
       const model = modelValue();
       if (!model) return (($("#pe-err", d).textContent = t("pe_err_model")));
+      if (/\.gguf$/.test(model)) return advice(t("pe_recommend"), `<div class="small">${esc(t("pe_recommend_gguf"))}</div>`);
       advice(t("pe_recommend"), `<div class="small muted">${esc(t("pe_working"))}</div>`);
       let rec;
       try { rec = await FT.raw(`/recommend?model=${encodeURIComponent(model)}`); }
@@ -466,8 +467,9 @@ const FTProfileEditor = (() => {
       const reserved = rows.filter((r) => RESERVED.has(r.spelling)).map((r) => r.spelling);
       if (reserved.length) return (err.textContent = t("pe_err_reserved", { flags: reserved.join(" ") }));
       try {
-        if (profile.name && profile.name !== name && !profile._new) await FT.raw(`/profiles/${encodeURIComponent(profile.name)}`, { method: "DELETE" });
         await FT.raw(`/profiles/${encodeURIComponent(name)}`, { method: "PUT", json: { model, port: portS ? +portS : null, args: toArgs(rows) } });
+        // renamed: the old one goes only after the new one is stored, so a refused save loses nothing
+        if (profile.name && profile.name !== name && !profile._new) await FT.raw(`/profiles/${encodeURIComponent(profile.name)}`, { method: "DELETE" });
         d.close(); onSaved?.();
       } catch (e) { err.textContent = e.body?.detail || e.message; }
     };

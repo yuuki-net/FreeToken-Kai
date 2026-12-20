@@ -1,15 +1,17 @@
 """Models present on this host, for the web console's profile editor. stdlib only (the daemon imports it).
 
 A profile's model must be something ``ft serve --model`` can open: a local folder by absolute path (a
-bare folder name is taken for a Hugging Face repo id and fails), or a repo id already in the Hugging
-Face cache. Looks in ``~/models`` plus ``$FREETOKEN_MODELS_DIRS`` (``:``-separated) and the HF hub cache."""
+bare folder name is taken for a Hugging Face repo id and fails), a ``.gguf`` file (the first shard of a
+split one; never its folder), or a repo id already in the Hugging Face cache. Looks in ``~/models`` plus ``$FREETOKEN_MODELS_DIRS`` (``:``-separated) and the HF hub cache."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 
 WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pt")
+_SHARD = re.compile(r"-(\d{5})-of-(\d{5})\.gguf$")
 
 
 def model_dirs(extra: list[str] | None = None) -> list[str]:
@@ -53,6 +55,73 @@ def _describe(folder: str) -> dict | None:
     return info if weights else None
 
 
+def is_gguf(path: str) -> bool:
+    return path.endswith(".gguf")
+
+
+def display_name(value: str) -> str:
+    """The last part of a path; a GGUF's without its extension and shard number."""
+    name = os.path.basename(value)
+    return _SHARD.sub("", name).removesuffix(".gguf")
+
+
+def gguf_models(folder: str) -> list[str] | None:
+    """The GGUF files in this folder that ``--model`` opens: one per model, the first shard of a split
+    one, without the vision towers (``mmproj*``). None when the folder itself is the model: it
+    holds another weight format, or is a converted checkpoint that carries its source's GGUF metadata."""
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError:
+        return None
+    if "source_metadata.gguf" in names or any(n.endswith(WEIGHT_SUFFIXES) and not is_gguf(n) for n in names):
+        return None
+    ggufs = [n for n in names if is_gguf(n)]
+    if not ggufs:
+        return None
+    heads = [n for n in ggufs if "mmproj" not in n.lower() and (not (m := _SHARD.search(n)) or m.group(1) == "00001")]
+    return [os.path.join(folder, n) for n in heads]
+
+
+def _gguf_size(path: str) -> int:
+    m = _SHARD.search(path)
+    shards = [f"{path[:m.start()]}-{i:05d}-of-{m.group(2)}.gguf" for i in range(1, int(m.group(2)) + 1)] if m else [path]
+    size = 0
+    for p in shards:
+        try:
+            size += os.stat(p).st_size
+        except OSError:
+            pass
+    return size
+
+
+def _gguf_entries(files: list[str], source: str) -> list[dict]:
+    return [{"value": f, "name": display_name(f), "source": source, "kind": "gguf", "quant": "GGUF", "size_bytes": _gguf_size(f)}
+            for f in files]
+
+
+def _resolve_gguf(path: str) -> str:
+    """A ``.gguf`` file somebody named: any shard stands for its first one."""
+    if not os.path.isfile(path):
+        raise ValueError(f"no GGUF file at {path}")
+    if "mmproj" in os.path.basename(path).lower():
+        raise ValueError(f"{os.path.basename(path)} is a vision tower, not a model; give the model's own .gguf (the tower next to it is found by itself)")
+    m = _SHARD.search(path)
+    if m and m.group(1) != "00001":
+        first = f"{path[:m.start()]}-00001-of-{m.group(2)}.gguf"
+        if not os.path.isfile(first):
+            raise ValueError(f"{os.path.basename(path)} is one shard of a split GGUF and the first shard is not next to it")
+        return first
+    return path
+
+
+def _resolve_gguf_folder(folder: str, files: list[str]) -> str:
+    if len(files) == 1:
+        return files[0]
+    if not files:
+        raise ValueError(f"no model in {folder}: its GGUF files are vision towers or later shards")
+    raise ValueError(f"{folder} holds more than one GGUF model; give one of the files: {', '.join(os.path.basename(f) for f in files)}")
+
+
 def q2_gguf_for(path: str) -> str | None:
     """The Q2_0 GGUF of this checkpoint's experts, when one sits next to it: a sibling directory
     whose name starts with the checkpoint's own (its quantization suffix dropped) and contains
@@ -91,21 +160,33 @@ def resolve_model(value: str, extra_dirs: list[str] | None = None) -> str:
     if not value:
         raise ValueError("model is required")
     if os.path.isabs(value):
+        if is_gguf(value) and not os.path.isdir(value):
+            return _resolve_gguf(value)
         if not os.path.isdir(value):
             raise ValueError(f"no model folder at {value}")
-        return value
+        files = gguf_models(value)
+        return value if files is None else _resolve_gguf_folder(value, files)
     if "/" in value:  # org/name: a Hugging Face repo id, left to ft serve
         return value
-    matches = [m["value"] for m in list_models(extra_dirs) if m["value"].startswith("/") and os.path.basename(m["value"]) == value]
+    local = [m for m in list_models(extra_dirs) if m["value"].startswith("/")]
+    matches = [m["value"] for m in local if value in _names(m)]
     if len(matches) == 1:
         return matches[0]
     if not matches:
-        known = ", ".join(sorted(os.path.basename(m["value"]) for m in list_models(extra_dirs) if m["value"].startswith("/"))) or "(none)"
+        known = ", ".join(sorted(m["name"] for m in local)) or "(none)"
         raise ValueError(
             f"no model folder named {value!r}; a bare name is read as a Hugging Face repo id and fails at load. "
             f"Give the folder path or one of: {known}"
         )
     raise ValueError(f"{value!r} matches more than one model folder; give the full path")
+
+
+def _names(entry: dict) -> tuple[str, ...]:
+    """What a person may call this model: its name, and for a GGUF also the file's and its folder's."""
+    path = entry["value"]
+    if entry.get("kind") != "gguf":
+        return (os.path.basename(path),)
+    return entry["name"], os.path.basename(path), os.path.basename(os.path.dirname(path))
 
 
 def _hf_cache() -> str:
@@ -116,6 +197,7 @@ def _hf_cache() -> str:
 
 
 def list_models(extra_dirs: list[str] | None = None) -> list[dict]:
+    """Each entry's ``value`` is what ``--model`` takes: a folder, a repo id, or with ``kind: "gguf"`` a file."""
     out = []
     for root in model_dirs(extra_dirs):
         try:
@@ -125,6 +207,10 @@ def list_models(extra_dirs: list[str] | None = None) -> list[dict]:
         for name in entries:
             path = os.path.join(root, name)
             if not os.path.isdir(path):
+                continue
+            files = gguf_models(path)
+            if files is not None:
+                out += _gguf_entries(files, root)
                 continue
             info = _describe(path)
             if info:
@@ -147,9 +233,15 @@ def list_models(extra_dirs: list[str] | None = None) -> list[dict]:
         except OSError:
             continue
         for rev in revs:
-            info = _describe(os.path.join(snaps, rev))
+            snap = os.path.join(snaps, rev)
+            files = gguf_models(snap)
+            if files:  # ft serve opens a GGUF by its file, not by the repo it came from
+                out += _gguf_entries(files, "Hugging Face キャッシュ")
+                break
+            info = _describe(snap) if files is None else None
             if info:
                 repo_id = repo[len("models--"):].replace("--", "/")
                 out.append({"value": repo_id, "name": repo_id, "source": "Hugging Face キャッシュ", **info})
                 break
-    return out
+    tiers = {m.get("expert_gguf") for m in out}  # a checkpoint's expert tier is offered with the checkpoint
+    return [m for m in out if m["value"] not in tiers]

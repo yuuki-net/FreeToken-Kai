@@ -581,7 +581,7 @@ FTI18N.add({
   $("#bm-model").disabled = $("#bm-start").disabled = true;
   if (managed) {
     [models, engineCfg] = await Promise.all([
-      FT.raw("/models").then((d) => d.models || [], () => []),
+      FT.raw("/models").then((d) => (d.models || []).filter((m) => m.kind !== "gguf"), () => []),  // it measures checkpoint folders only
       FT.raw("/engine/config").catch(() => null),
     ]);
   } else models = [{ value: "/home/demo/models/Qwen3.8-Flash-Next-NVFP4", name: "Qwen3.8-Flash-Next-NVFP4", size_bytes: 70 * 2 ** 30 }];

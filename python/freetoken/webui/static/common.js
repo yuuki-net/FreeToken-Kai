@@ -127,7 +127,7 @@ const FT = (() => {
 
   // display only: a model is shown by its folder name, other text gets the home directory folded to ~
   const homePath = (s) => String(s ?? "").replace(/(^|[\s='"(])\/(?:home\/[^/\s'"]+|root)(?=\/|\s|$)/g, "$1~");
-  const modelName = (m) => { const s = String(m ?? ""); return s.startsWith("/") || s.startsWith("~") ? s.replace(/\/+$/, "").split("/").pop() : s; };
+  const modelName = (m) => { const s = String(m ?? ""); return s.startsWith("/") || s.startsWith("~") ? s.replace(/\/+$/, "").split("/").pop().replace(/(-\d{5}-of-\d{5})?\.gguf$/, "") : s; };
 
   function header(active) {
     const el = document.createElement("header");

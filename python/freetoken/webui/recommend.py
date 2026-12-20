@@ -13,7 +13,7 @@ import math
 import os
 import subprocess
 
-from .models import q2_gguf_for, resolve_model
+from .models import is_gguf, q2_gguf_for, resolve_model
 
 GiB = 1 << 30
 # Qwen3.8-Flash-Next on one card whose VRAM the non-expert weights nearly fill (a 3060 12 GB):
@@ -167,6 +167,8 @@ def recommend(model: str, *, extra_dirs: list[str] | None = None, experts: str |
     ``experts="checkpoint"`` keeps the checkpoint's own experts although a Q2_0 GGUF sits next to
     it (the benchmark measures either one on request); otherwise the GGUF is proposed when it is there."""
     path = resolve_model(model, extra_dirs)
+    if is_gguf(path):  # the rules read a checkpoint's config.json; without it a MoE would be taken for a dense model
+        raise ValueError("no recommended settings for a GGUF model: the rules read a checkpoint's config.json, which a GGUF does not have")
     facts = model_facts(path) if os.path.isdir(path) else {}
     cards, mem, cores = gpus(), host_memory(), physical_cores()
     vram = min((g["total_bytes"] for g in cards), default=0)

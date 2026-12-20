@@ -72,6 +72,89 @@ def test_unknown_name_error_lists_what_is_there(models):
         resolve_model("gpt-oss-20B")  # case matters: it is a folder name
 
 
+@pytest.fixture
+def gguf(models):
+    d = models / "Qwen4-35B-A3B-GSQ-RCO-GGUF"
+    d.mkdir()
+    for name, size in (("Q-Q3_K-00001-of-00002.gguf", 3), ("Q-Q3_K-00002-of-00002.gguf", 4), ("mmproj-Q-BF16.gguf", 9)):
+        (d / name).write_bytes(b"0" * size)
+    return d
+
+
+def test_a_gguf_model_is_listed_by_its_file(gguf):
+    from freetoken.webui.models import list_models
+
+    entry = next(m for m in list_models() if m.get("kind") == "gguf")  # one: no second shard, no vision tower
+    assert entry["value"] == str(gguf / "Q-Q3_K-00001-of-00002.gguf")
+    assert (entry["name"], entry["size_bytes"]) == ("Q-Q3_K", 7)
+    assert sum(m.get("kind") == "gguf" for m in list_models()) == 1
+
+
+@pytest.mark.parametrize("given", [
+    "{d}/Q-Q3_K-00001-of-00002.gguf", "{d}/Q-Q3_K-00002-of-00002.gguf", "{d}", "{d}/",
+    "Q-Q3_K", "Q-Q3_K-00001-of-00002.gguf", "Qwen4-35B-A3B-GSQ-RCO-GGUF",
+])
+def test_every_way_to_name_a_gguf_resolves_to_the_file_ft_serve_opens(gguf, given):
+    assert resolve_model(given.format(d=gguf)) == str(gguf / "Q-Q3_K-00001-of-00002.gguf")
+
+
+def test_gguf_files_that_are_not_a_model_are_refused(gguf):
+    with pytest.raises(ValueError, match="vision tower"):
+        resolve_model(str(gguf / "mmproj-Q-BF16.gguf"))
+    with pytest.raises(ValueError, match="no GGUF file"):
+        resolve_model(str(gguf / "missing.gguf"))
+    (gguf / "Q-Q3_K-00001-of-00002.gguf").unlink()
+    with pytest.raises(ValueError, match="first shard"):
+        resolve_model(str(gguf / "Q-Q3_K-00002-of-00002.gguf"))
+    with pytest.raises(ValueError, match="no model in"):
+        resolve_model(str(gguf))
+
+
+def test_a_folder_of_several_ggufs_asks_for_the_file(gguf):
+    (gguf / "Q-Q4_K.gguf").write_bytes(b"0")
+    with pytest.raises(ValueError, match="Q-Q4_K.gguf"):
+        resolve_model(str(gguf))
+    with pytest.raises(ValueError, match="more than one"):
+        resolve_model(gguf.name)
+    assert resolve_model("Q-Q4_K") == str(gguf / "Q-Q4_K.gguf")
+
+
+def test_a_folder_with_other_weights_or_converted_from_a_gguf_stays_a_folder(models):
+    (models / "gpt-oss-20b" / "extra.gguf").write_bytes(b"0")
+    assert resolve_model("gpt-oss-20b") == str(models / "gpt-oss-20b")
+    ftw = models / "converted"
+    ftw.mkdir()
+    (ftw / "source_metadata.gguf").write_bytes(b"0")
+    assert resolve_model(str(ftw)) == str(ftw)
+
+
+def test_an_expert_tier_at_the_top_of_its_folder_is_still_not_a_model(models):
+    from freetoken.webui.models import list_models
+
+    flash = _model_dir(models, "Qwen3.8-Flash-Next-NVFP4")
+    (flash / "config.json").write_text(json.dumps({"architectures": ["X"], "model_type": "qwen4_exp"}))
+    g = models / "Qwen3.8-Flash-Next-GGUF"
+    g.mkdir()
+    (g / "Qwen3.8-Flash-Next-Q2_0.gguf").write_bytes(b"0")
+    assert not any(m.get("kind") == "gguf" for m in list_models())
+
+
+def test_a_gguf_profile_is_saved_and_edited_as_the_file(gguf, tmp_path):
+    from freetoken.daemon.profiles import ProfileStore
+
+    store = ProfileStore(str(tmp_path / "profiles.json"))
+    saved = store.put("q", str(gguf), 1919, ["--dtype", "float16"])
+    assert saved["model"] == str(gguf / "Q-Q3_K-00001-of-00002.gguf")
+    assert store.put("q", saved["model"], 1919, saved["args"])["model"] == saved["model"]
+
+
+def test_no_recommended_settings_for_a_gguf(gguf):
+    from freetoken.webui.recommend import recommend
+
+    with pytest.raises(ValueError, match="GGUF"):
+        recommend(str(gguf))
+
+
 class _Manager:
     def __init__(self):
         self.started = None
@@ -113,3 +196,19 @@ def test_start_refuses_a_model_that_is_not_there(client):
     assert r.status_code == 400
     assert "not-here" in r.json()["detail"]
     assert manager.started is None
+
+
+def test_the_benchmark_refuses_a_gguf_before_it_starts_anything(gguf, tmp_path, monkeypatch):
+    from freetoken.webui.tuner import TuneJob
+
+    started = []
+    monkeypatch.setattr(TuneJob, "start", lambda self, *a, **k: started.append(a) or {})
+    app = build_app(
+        manager=_Manager(), ring=LogRing(), probe=None, footprint_fn=lambda pid: {},
+        lifecycle_pool=ThreadPoolExecutor(1), proxy_pool=ThreadPoolExecutor(1), default_serve_port=1919,
+        console=True, console_cache_dir=str(tmp_path / "console"),
+    )
+    c = TestClient(app, base_url="http://127.0.0.1:1901", client=("127.0.0.1", 50000))
+    r = c.post("/tune/start", json={"model": str(gguf)})
+    assert r.status_code == 400 and "GGUF" in r.json()["detail"]
+    assert started == []
