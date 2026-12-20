@@ -57,6 +57,8 @@ chunked prefill, `--pp-size` and `--spec-mtp` behave the same.
   from the checkpoint's own config since transformers 5.18 does not know the name), the
   Qwen3.5-MoE family (Qwen3.6-35B-A3B, Ornith-1.5-35B-A3B) and dense Qwen3.5. A tower with DeepStack (Qwen3-VL proper) and the
   other image families (Gemma-4, GLM-5.3-Flash, Muse-Glimmer, MiniMax-M3) are refused at start.
+- With a GGUF model the tower comes from its `mmproj` file: the one beside the model, or the one
+  `--mmproj` names.
 - Use `--image-max-tokens` to bound the CPU time and the prompt length: the Qwen VL processor's
   own limit is 16384 tokens per image (a 4032x3024 photo becomes 11844 tokens). `256` keeps one
   image at 512x512 or less.

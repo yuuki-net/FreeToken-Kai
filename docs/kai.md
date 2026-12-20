@@ -1,7 +1,7 @@
 # FreeToken Kai (改)
 
 An unofficial fork of [FlashML-org/FreeToken](https://github.com/FlashML-org/FreeToken),
-merged with upstream `main` at commit `c6c6d25` (2026-12-11). It is not affiliated with, endorsed
+merged with upstream `main` at commit `7406070` (2026-12-17). It is not affiliated with, endorsed
 by, or supported by FlashML. The license is unchanged (Apache-2.0).
 
 The fork adds eleven things upstream does not have:
@@ -537,8 +537,33 @@ and `--indexer-kv-dtype fp8` (the compressed index keys in 8 bits). What this fo
   `--mm-encoder-weights cpu` all answer correctly.
 - Decode is 3-10 tokens/s and prompt processing 3-7 tokens/s (1280-token chunks; a 3,500-token
   prompt did not finish in nine minutes): the expert bank (17 GiB) and the rest of the server
-  fill the RAM, and 27 of the 40 layers decode on the CPU. Ornith-1.5-35B-A3B, whose dense
-  weights are 1.7 GiB, is the 35B-A3B for this card.
+  fill the RAM, and 27 of the 40 layers decode on the CPU. Use a smaller GGUF instead:
+
+**On the RTX 2060, a 3-bit GGUF of it is usable.** `ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF`, the
+Q3_K files (39 GB: 12.2 GiB of experts in Q2_0 to Q5_K by layer, the PLE tables read from disk)
+with the BF16 `mmproj` beside them:
+
+```bash
+ft serve --model .../Qwen4-35B-A3B-GSQ-RCO-Q3_K-00001-of-00002.gguf --dtype float16 \
+  --moe-strategy hybrid --moe-cpu-layers auto --disable-moe-prefill-overlap --max-running-req 1 \
+  --host-embedding --kv-cache-dtype q4_0 --kv-reserve-tokens 65536 --max-seq-len-override 65536 \
+  --memory-ratio 0.76 --moe-cpu-threads 11 --mm-encoder-weights cpu --image-max-tokens 256
+```
+
+Same card, same context (64k), against Ornith-1.5-35B-A3B-NVFP4 (2026-12-20):
+
+| | Qwen4 Q3_K | Ornith-1.5 NVFP4 |
+|---|---|---|
+| decode, short prompt | 36 tokens/s | 43 tokens/s |
+| decode, 28k of context | 33 tokens/s | 31 tokens/s |
+| first token of a new 28k prompt | 86 s | 50-55 s |
+
+- Run `ft bench bw --model <the GGUF>` once: without its rows the hybrid strategy fetches one
+  expert a step, and decode is 31-33 tokens/s.
+- It took two fixes: the QSA prepare kernel now rounds and stores in fp16 as well as bf16 (Turing
+  runs in `--dtype float16`), and `--mm-encoder-weights cpu` takes a GGUF model's vision tower
+  from its `mmproj` (it used to read the GGUF itself as a config file, until the RAM ran out).
+- A four-colour image and a tool call answer correctly.
 
 **On RTX 3060 12 GB cards it is usable, and one card is enough.** The same checkpoint, 64k of
 context, hybrid, `--moe-cpu-layers auto`, 7 CPU threads, `--mm-encoder-weights cpu`, two
