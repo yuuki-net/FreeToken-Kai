@@ -287,13 +287,17 @@ def _spec_runner():
 
 def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
     """Resolve k and the method's own limits, then check what every speculative method needs of the target."""
-    # Kai: upstream's verify path runs through forward_logits, which knows neither the pipeline
-    # engine's residual hand-off nor --spec-mtp's extend-batch windows
+    # Kai: upstream's verify path runs through forward_logits, which does not know --spec-mtp's
+    # extend-batch windows
     if getattr(config, "spec_mtp", 0) > 0:
         raise ValueError("--speculative-algorithm and --spec-mtp are two speculative decoders; pick one")
-    if getattr(config, "is_pp", False):
-        raise ValueError("--speculative-algorithm does not run under --pp-size (use --spec-mtp there)")
     runner = _spec_runner()
+    if getattr(config, "is_pp", False) and not runner.serves_pipeline(config):
+        raise ValueError(
+            f"--speculative-algorithm {config.speculative_algorithm} does not run under --pp-size for "
+            f"{config.hf_config.architectures[0]}: only dflash on a target without linear attention does "
+            "(the Qwen3.5 / Flash-Next families have --spec-mtp there)"
+        )
     runner.adjust_config(config, override)
     override("spec_slot_states", runner.slot_states(config))
     if windowed_kv and not runner.target_may_be_windowed(config):
@@ -487,6 +491,8 @@ def _host_embedding_keys(model, config: EngineConfig) -> frozenset[str]:
         id(op.weight) for op in iter_ops(model) if type(op) is VocabParallelEmbedding and id(op) not in tied and not op.quant_method.online
     }
     keys = frozenset(key for key, t in model.state_dict().items() if id(t) in tables)
+    if not any(type(op) is VocabParallelEmbedding for op in iter_ops(model)) and config.is_pp:
+        return keys  # a pipeline rank without the embedding: another rank moves its table
     if not keys and tied:
         raise ValueError(
             "--embed-weights host: this model's embedding table is tied to its LM head, which reads the whole table "
@@ -498,6 +504,15 @@ def _host_embedding_keys(model, config: EngineConfig) -> frozenset[str]:
             "table stays on the GPU); serve it with --embed-weights gpu"
         )
     return keys
+
+
+def _streamed_encoder_keys(model, config: EngineConfig) -> frozenset[str]:
+    """State-dict keys of the encoder blocks --mm-encoder-weights host streams, for a model that names them
+    (``encoder_block_prefix``): they load to host RAM, so the GPU never holds the whole tower."""
+    prefix = getattr(model, "encoder_block_prefix", None)
+    if prefix is None or not config.builds_tower or config.mm.encoder_weights != "host":
+        return frozenset()
+    return frozenset(key for key in model.state_dict() if key.startswith(prefix))
 
 
 def _online_quant_keys(model, config: EngineConfig) -> frozenset[str]:
@@ -1572,6 +1587,7 @@ class Engine:
         staged_keys = _online_quant_keys(self.model, config)
         if config.online_quant:
             logger.info_rank0(f"--online-quant {config.online_quant}: converting {len(staged_keys)} weights at load")
+        staged_keys |= _streamed_encoder_keys(self.model, config)
         # safetensors 0.8.0 keeps page-locked host memory it took to read straight onto the GPU,
         # which is fatal where the pin budget is about 1 GiB (safetensors_compat has the numbers)
         from freetoken.models.safetensors_compat import host_staged_reads, reason, wanted
@@ -2793,16 +2809,38 @@ class Engine:
 
     def forward_logits(self, batch: Batch) -> torch.Tensor:
         """The batch's logits from its captured graph, or eagerly when none fits -- upstream's
-        verify step (spec/runner.py) runs its forward through this. One GPU only: Kai's own
-        forward (pipeline ranks, --spec-mtp, the decode timeline) is ``_forward_batch``."""
+        verify step (spec/runner.py) runs its forward through this; Kai's own forward (--spec-mtp,
+        the decode timeline) is ``_forward_batch``. Under --pp-size a non-last rank returns the
+        residual stream, which it has handed on along with the draft's features."""
         use_graph = self.graph_runner.can_use_cuda_graph(batch)
+        pp, rows = self.pp_comm, batch.size * batch.rows_per_req
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph):
-            logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+            if pp is not None and not pp.is_first:
+                hidden_in = self._recv_hidden(batch, rows)
+                if use_graph:
+                    # the captured graph reads its static buffer; the padding rows keep what they had
+                    self.graph_runner.buffer.pp_in[:rows].copy_(hidden_in)
+                self.ctx.pp_hidden_in = hidden_in
+            try:
+                logits = self.graph_runner.replay(batch) if use_graph else self.model.forward()
+            finally:
+                self.ctx.pp_hidden_in = None
+        if pp is not None and not pp.is_last:
+            pp.send_hidden(logits[:rows], self.spec.outgoing_features(batch))
         if self.cpu_moe_executor is not None:
             # One pinned read: surfaces a fired flag-handshake watchdog (dead coordinator
             # -> stale expert outputs) as a loud error instead of silent corruption.
             self.cpu_moe_executor.raise_if_unhealthy()
         return logits
+
+    def _recv_hidden(self, batch: Batch, rows: int) -> torch.Tensor:
+        """The previous pipeline rank's residual stream; the draft features that came with it go to the proposer."""
+        shape = self.spec.incoming_features(batch) if getattr(self, "spec", None) is not None else None
+        if shape is None:
+            return self.pp_comm.recv_hidden(rows)
+        hidden, features = self.pp_comm.recv_hidden(rows, shape)
+        self.spec.take_features(batch, features)
+        return hidden
 
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         prof = self._prefill_profiler() if batch.is_prefill and not batch.spec_verify else None
@@ -2893,7 +2931,7 @@ class Engine:
             sg.stage(batch)
         with self.ctx.forward_batch(batch), self.model.forward_host_ctx(batch, use_graph or sg is not None):
             if pp is not None and not pp.is_first:
-                hidden_in = pp.recv_hidden(rows)
+                hidden_in = self._recv_hidden(batch, rows)
                 if prof is not None:
                     prof.mark("recv_hidden")
                 if use_graph:
@@ -2941,7 +2979,7 @@ class Engine:
         if pp is not None and not pp.is_last:
             # not the head: hand the residual stream on, then take the tokens the last rank
             # sampled (the scheduler on every rank feeds them into the next step)
-            pp.send_hidden(logits[:rows])
+            pp.send_hidden(logits[:rows], self.spec.outgoing_features(batch) if spec_prefill else None)
             if prof is not None:
                 prof.mark("send_hidden")
             spec_res = None

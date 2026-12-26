@@ -134,6 +134,33 @@ def test_host_streamed_weights_compute_the_same_output():
     assert torch.equal(tower.forward(feature, [[1, 8, 8]]), resident)
 
 
+def test_streamed_blocks_load_without_passing_through_the_gpu():
+    from freetoken.engine.engine import _materialize_loaded_weight_state_dict, _streamed_encoder_keys
+    from freetoken.models.muse_glimmer.model import MuseGlimmerForConditionalGeneration
+    from freetoken.utils import torch_dtype
+
+    vc = _tiny_vc()
+    source = _build(vc)
+    feature = torch.randn(64, vc.patch_dim, device="cuda", dtype=torch.bfloat16)
+    want = source.forward(feature, [[1, 8, 8]])
+
+    model = MuseGlimmerForConditionalGeneration.__new__(MuseGlimmerForConditionalGeneration)
+    with torch.device("meta"), torch_dtype(torch.bfloat16):
+        model.vision_tower = MuseGlimmerVisionModel(vc)
+    expected = model.state_dict()
+    config = lambda mode, builds=True: SimpleNamespace(builds_tower=builds, mm=SimpleNamespace(encoder_weights=mode))
+    keys = _streamed_encoder_keys(model, config("host"))
+    assert keys == {k for k in expected if k.startswith("vision_tower.layers.")} and 0 < len(keys) < len(expected)
+    assert not _streamed_encoder_keys(model, config("gpu")) and not _streamed_encoder_keys(model, config("host", False))
+
+    weights = [(f"vision_tower.{k}", t.cpu()) for k, t in source.state_dict().items()]
+    state = _materialize_loaded_weight_state_dict(expected, weights, device=torch.device("cuda"), staged_keys=keys)
+    assert {k for k, t in state.items() if t.device.type == "cpu"} == keys
+    model.load_state_dict(state)
+    model.place_encoder_weights("host")
+    assert torch.equal(model.vision_tower.forward(feature, [[1, 8, 8]]), want)
+
+
 def _textured_image(width, height):
     """Gradient, shapes and mild noise: on flat colour fields the bf16 reference itself drifts far from its fp32 result."""
     from PIL import Image, ImageDraw

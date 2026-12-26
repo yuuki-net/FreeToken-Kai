@@ -245,3 +245,64 @@ def test_gpt_oss_swa_pool_maps_only_local_layers(monkeypatch):
             groups=cfg.kv_cache_group_specs(), num_layers=4, num_full_pages=8, page_size=1,
             dtype=torch.bfloat16, device=torch.device("cpu"),
         )
+
+
+# ----------------------------------------------------------------------------------
+# muse_glimmer: dense, sliding x3 + full, separate LM head
+# ----------------------------------------------------------------------------------
+
+
+def _muse():
+    from freetoken.models.muse_glimmer.config import parse_config
+    from tests.models.test_muse_glimmer import _hf_config
+
+    return parse_config(_hf_config(8))
+
+
+def test_muse_glimmer_ranks_split_the_stack(monkeypatch):
+    from freetoken.models.config import window_model_config
+    from freetoken.models.muse_glimmer.model import MuseGlimmerForConditionalGeneration
+    from freetoken.models.pipeline import RemoteLayer
+
+    full = _muse()
+    whole = None
+    parts = []
+    for rank, (start, end) in enumerate([(0, 8), (0, 4), (4, 8)]):
+        _pp(monkeypatch, max(0, rank - 1), 1 if rank == 0 else 2, start, end, 8)
+        model = _meta_build(MuseGlimmerForConditionalGeneration, full if rank == 0 else window_model_config(full, start, end))
+        if rank == 0:
+            whole = set(model.state_dict())
+        else:
+            parts.append(model)
+    first, last = parts
+    assert (first.model.pp_first, first.model.pp_last, last.model.pp_first, last.model.pp_last) == (True, False, False, True)
+    assert first.pp_hidden_width == last.pp_hidden_width == full.hidden_size
+    assert all(isinstance(first.model.layers.op_list[i], RemoteLayer) == (i >= 4) for i in range(8))
+    a, b = set(first.state_dict()), set(last.state_dict())
+    assert a | b == whole and not a & b
+    assert "model.embed_tokens.weight" in a and {"lm_head.weight", "model.norm.weight"} <= b
+
+
+def test_muse_glimmer_last_rank_keeps_the_embedding_for_a_draft(monkeypatch):
+    from freetoken.models.config import window_model_config
+    from freetoken.models.muse_glimmer.model import MuseGlimmerForConditionalGeneration
+
+    cfg = replace(window_model_config(_muse(), 4, 8), draft_embed=True)
+    _pp(monkeypatch, 1, 2, 4, 8, 8)
+    last = _meta_build(MuseGlimmerForConditionalGeneration, cfg)
+    assert "model.embed_tokens.weight" in last.state_dict()
+
+
+def test_embed_weights_host_moves_only_the_tables_a_rank_has(monkeypatch):
+    from types import SimpleNamespace
+
+    from freetoken.engine.engine import _host_embedding_keys
+    from freetoken.models.config import window_model_config
+    from freetoken.models.muse_glimmer.model import MuseGlimmerForConditionalGeneration
+
+    config = SimpleNamespace(embed_weights="host", is_pp=True)
+    table = {"model.embed_tokens.weight"}
+    for rank, (start, end), draft, want in ((0, (0, 4), False, table), (1, (4, 8), False, set()), (1, (4, 8), True, table)):
+        _pp(monkeypatch, rank, 2, start, end, 8)
+        cfg = replace(window_model_config(_muse(), start, end), draft_embed=draft)
+        assert _host_embedding_keys(_meta_build(MuseGlimmerForConditionalGeneration, cfg), config) == want

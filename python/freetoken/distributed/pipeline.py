@@ -106,13 +106,18 @@ class PipelineComm:
             self._stage[key] = buf
         return buf[:nbytes]
 
-    def send_hidden(self, hidden: torch.Tensor) -> None:
+    def send_hidden(self, hidden: torch.Tensor, extra: torch.Tensor | None = None) -> None:
+        """``extra`` rides in the same message (a speculative draft's tapped layer outputs); the
+        peer passes its shape to ``recv_hidden``."""
         assert not self.is_last
         dst = self.info.rank + 1
         key = self._take_send_slot(dst)
-        flat = hidden.contiguous().view(-1).view(_BYTE_VIEW)
-        buf = self._staging(key, flat.numel())
-        buf.copy_(flat)  # synchronous D2H: the send below reads it on the host
+        parts = [t.contiguous().view(-1).view(_BYTE_VIEW) for t in (hidden, extra) if t is not None]
+        buf = self._staging(key, sum(p.numel() for p in parts))
+        off = 0
+        for part in parts:
+            buf[off : off + part.numel()].copy_(part)  # synchronous D2H: the send below reads it on the host
+            off += part.numel()
         if self.send_ahead == 1:
             # returns once the peer posts its recv, i.e. after it finishes its previous forward
             self._waits.begin(
@@ -156,11 +161,14 @@ class PipelineComm:
             work.wait()
             self._free_keys.append(key)
 
-    def recv_hidden(self, rows: int) -> torch.Tensor:
+    def recv_hidden(self, rows: int, extra: tuple[int, int] | None = None):
+        """The previous rank's residual stream; with ``extra`` = (rows, width) also the tensor of
+        that shape sent along with it, as ``(hidden, extra)``."""
         assert not self.is_first
         assert self.hidden_width is not None and self.hidden_dtype is not None, "configure() first"
         nbytes = rows * self.hidden_width * self.hidden_dtype.itemsize
-        buf = self._staging("recv", nbytes)
+        extra_bytes = 0 if extra is None else extra[0] * extra[1] * self.hidden_dtype.itemsize
+        buf = self._staging("recv", nbytes + extra_bytes)
         src = self.info.rank - 1
         self._waits.begin("the hidden states ({detail} rows) from rank {peer}", src, rows)
         prof = _prefill_profile()
@@ -170,7 +178,10 @@ class PipelineComm:
         finally:
             self._waits.end()
         # synchronous H2D so the staging buffer can be reused by the next recv
-        return buf.to(self.device).view(self.hidden_dtype).view(rows, self.hidden_width)
+        hidden = buf[:nbytes].to(self.device).view(self.hidden_dtype).view(rows, self.hidden_width)
+        if extra is None:
+            return hidden
+        return hidden, buf[nbytes:].to(self.device).view(self.hidden_dtype).view(extra)
 
     def send_tokens(self, tokens_cpu: torch.Tensor) -> None:
         """Last rank: hand the sampled tokens to every other rank."""

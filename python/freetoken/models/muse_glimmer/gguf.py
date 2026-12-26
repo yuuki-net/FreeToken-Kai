@@ -150,7 +150,8 @@ def _unpermute(rows: torch.Tensor, heads: int) -> torch.Tensor:
 # Vision tower (a muse-glimmer mmproj)
 # ----------------------------------------------------------------------------------------------
 
-_PROJECTOR = "muse-glimmer"
+# 1.0 stores the two temporal slabs of the patch embedding summed, 1.5 stores both; the towers are otherwise the same
+_PROJECTORS = ("muse-glimmer", "muse-glimmer-1.5")
 _IMAGE_TOKEN = "<|patch|>"
 # not stored in the mmproj; llama.cpp hardcodes the same values (clip.cpp) and they match the HF release
 _TEMPORAL_PATCH = 2
@@ -180,8 +181,8 @@ _BLOCK = {
 
 def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, model_path: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
     """The HF config.json keys and the preprocessor_config.json of the tower in ``mmproj``, for the text GGUF whose metadata is ``text_md``."""
-    if mmproj.projector != _PROJECTOR:
-        raise ValueError(f"mmproj {mmproj.path} is a {mmproj.projector!r} tower; Muse-Glimmer needs {_PROJECTOR!r}")
+    if mmproj.projector not in _PROJECTORS:
+        raise ValueError(f"mmproj {mmproj.path} is a {mmproj.projector!r} tower; Muse-Glimmer needs one of {_PROJECTORS}")
     md, index = load_gguf_metadata(mmproj.path), gguf_tensor_index(mmproj.path)
 
     def kv(key: str):
@@ -200,7 +201,7 @@ def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, 
     hidden, patch, merge = int(kv("embedding_length")), int(kv("patch_size")), int(kv("spatial_merge_size"))
     # ggml order [kw, kh, in, out]: one summed slab, not the HF [out, temporal * in * kh * kw]
     if tuple(index["v.patch_embd.weight"].ne) != (patch, patch, 3, hidden):
-        raise ValueError(f"mmproj {mmproj.path}: v.patch_embd.weight {tuple(index['v.patch_embd.weight'].ne)} is not the summed [p, p, 3, hidden] layout")
+        raise ValueError(f"mmproj {mmproj.path}: v.patch_embd.weight {tuple(index['v.patch_embd.weight'].ne)} is not the [p, p, 3, hidden] layout")
     # ggml order [hidden, rows]: a square table of side x side positions
     rows = int(index["v.position_embd.weight"].ne[1])
     side = math.isqrt(rows)
@@ -256,15 +257,16 @@ def iter_mmproj_weights(mmproj: Mmproj) -> Iterator[tuple[str, torch.Tensor]]:
     heads = int(load_gguf_metadata(mmproj.path)["clip.vision.attention.head_count"])
     n_blocks = 1 + max(int(n.split(".")[2]) for n in index if n.startswith("v.blk."))
 
-    # the converter stores W0 + W1 of the two temporal slabs, which is all an image needs (its frame fills both); the bf16 hi + lo split carries that f32 sum without rounding
-    summed = mmproj_tensor(index["v.patch_embd.weight"]).float().flatten(1)
-    hi = summed.bfloat16()
-    lo = (summed - hi.float()).bfloat16()
+    slab = mmproj_tensor(index["v.patch_embd.weight"]).float().flatten(1)
+    second = index.get("v.patch_embd.weight.1")
+    # the 1.0 converter stores W0 + W1 of the two temporal slabs, which is all an image needs (its frame fills both); the bf16 hi + lo split carries that f32 sum without rounding
+    hi = slab.bfloat16()
+    lo = (slab - hi.float()).bfloat16() if second is None else mmproj_tensor(second).float().flatten(1).bfloat16()
     yield "vision_tower.patch_embedder.patch_embedding.weight", torch.cat([hi, lo], dim=1)
     for gguf_name, name in _TOP.items():
         yield f"vision_tower.{name}", mmproj_tensor(index[gguf_name])
 
-    consumed = {"v.patch_embd.weight", *_TOP}
+    consumed = {"v.patch_embd.weight", "v.patch_embd.weight.1", *_TOP}
     for layer in range(n_blocks):
         blk, dst = f"v.blk.{layer}", f"vision_tower.layers.{layer}"
         for part in ("weight", "bias"):

@@ -53,7 +53,7 @@ class Proposer:
     @classmethod
     def adjust_config(cls, config, override) -> None:
         """Raise if this proposer cannot serve the config; the base rejects TP > 1."""
-        if config.tp_info.size > 1:
+        if config.tp_info.size > 1 and not getattr(config, "is_pp", False):
             raise ValueError(
                 "speculative decoding needs --tp 1 for now: without a cross-rank agreement on the drafts, "
                 "near-tied draft argmaxes can differ between ranks and the ranks diverge"
@@ -83,6 +83,16 @@ class Proposer:
         """Whether this proposer can serve a target with sliding-window or DSV4 window-tier KV; the window frees are only safe for a draft that stores no KV of its own."""
         return False
 
+    @classmethod
+    def serves_pipeline(cls, config) -> bool:
+        """Kai: whether this proposer runs under --pp-size: the draft on the last rank, ``relay_class`` on the others."""
+        return False
+
+    @classmethod
+    def relay_class(cls) -> type[Proposer]:
+        """Kai: the stand-in on the pipeline ranks before the last, which captures the features of its own layers and never drafts."""
+        raise NotImplementedError
+
     def __init__(self, config, target_model) -> None:
         self.config = config
         self.k = config.speculative_num_steps
@@ -102,6 +112,17 @@ class Proposer:
     def feature_sink(self, batch: Batch) -> FeatureSink | None:
         """What the target forward of a prefill or verify batch hands the draft."""
         return None
+
+    def outgoing_features(self, batch: Batch) -> torch.Tensor | None:
+        """Kai, --pp-size: the features of this and the earlier ranks' layers, to send with the residual stream."""
+        return None
+
+    def incoming_features(self, batch: Batch) -> tuple[int, int] | None:
+        """Kai, --pp-size: (rows, width) the previous rank's ``outgoing_features`` has for the same batch."""
+        return None
+
+    def take_features(self, batch: Batch, features: torch.Tensor) -> None:
+        """Kai, --pp-size: the previous rank's features, before this rank's forward."""
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Advance the draft on the verify's features; ``batch`` is the padded verify batch."""

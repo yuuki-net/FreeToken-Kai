@@ -411,6 +411,8 @@ class EngineConfig:
             config = replace(config, mtp_gguf=self.spec_mtp_gguf)
         if self.host_embedding and self.pp_is_first:
             config = replace(config, embed_host=True)
+        if self.speculative_algorithm == "dflash" and self.is_pp and self.pp_is_last:
+            config = replace(config, draft_embed=True)
         if config.vision_config is not None and not self.builds_tower:
             # a later pipeline rank, or a CPU tower, builds none; the rope sections parsed from it stay
             config = replace(config, vision_config=None)

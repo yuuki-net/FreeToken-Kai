@@ -42,7 +42,12 @@ class SpecRunner:
         self.config = config
         self.device = engine.device
         self.k = config.speculative_num_steps
-        self.proposer = proposer_class(config)(config, engine.model)
+        # Kai: under --pp-size the draft lives on the last rank; the others relay its features and
+        # take its drafts and the verdicts from there
+        self.pp = getattr(engine, "pp_comm", None)
+        self.drafts_here = self.pp is None or self.pp.is_last
+        cls = proposer_class(config)
+        self.proposer = cls(config, engine.model) if self.drafts_here else cls.relay_class()(config, engine.model)
         self.radix_lookahead = self.proposer.radix_lookahead
         self.engine = None
         # the step's drafts, from propose_into to the verify_step of the same batch
@@ -67,7 +72,10 @@ class SpecRunner:
 
     @classmethod
     def budget(cls, config) -> tuple[int, int]:
-        return proposer_class(config).budget(config)
+        proposer_cls = proposer_class(config)
+        if getattr(config, "is_pp", False) and not config.pp_is_last:
+            proposer_cls = proposer_cls.relay_class()
+        return proposer_cls.budget(config)
 
     @classmethod
     def slot_states(cls, config) -> tuple[SlotStateSpec, ...]:
@@ -76,6 +84,10 @@ class SpecRunner:
     @classmethod
     def target_may_be_windowed(cls, config) -> bool:
         return proposer_class(config).target_may_be_windowed(config)
+
+    @classmethod
+    def serves_pipeline(cls, config) -> bool:
+        return proposer_class(config).serves_pipeline(config)
 
     def attach(self, engine) -> None:
         """Second construction phase, after the pools and before graph capture."""
@@ -97,6 +109,17 @@ class SpecRunner:
     def feature_sink(self, batch: Batch) -> FeatureSink | None:
         return self.proposer.feature_sink(batch)
 
+    def outgoing_features(self, batch: Batch) -> torch.Tensor | None:
+        """What this pipeline rank sends along with the residual stream."""
+        return self.proposer.outgoing_features(batch)
+
+    def incoming_features(self, batch: Batch) -> tuple[int, int] | None:
+        """(rows, width) of what the previous pipeline rank sent along with the residual stream."""
+        return self.proposer.incoming_features(batch)
+
+    def take_features(self, batch: Batch, features: torch.Tensor) -> None:
+        self.proposer.take_features(batch, features)
+
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         self.proposer.on_prefill(batch, next_tokens_gpu)
 
@@ -104,9 +127,15 @@ class SpecRunner:
         """Draft k tokens per request into token_pool after its pending token at cached_len."""
         rows = make_device_tensor([r.table_idx for r in reqs], torch.int64, self.device)
         cols = make_device_tensor([r.cached_len for r in reqs], torch.int64, self.device)
-        self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+        if self.drafts_here:
+            self._proposal = self.proposer.propose(reqs, rows, token_pool[rows, cols])
+            drafts = self._proposal.draft_token_ids
+            if self.pp is not None:
+                self.pp.send_tokens(drafts.flatten().to(torch.int32).cpu())
+        else:
+            drafts = self.pp.recv_tokens(len(reqs) * self.k).view(-1, self.k).to(self.device)
         cols = cols.unsqueeze(1) + 1 + torch.arange(self.k, device=self.device)
-        token_pool[rows.unsqueeze(1), cols] = self._proposal.draft_token_ids.to(token_pool.dtype)
+        token_pool[rows.unsqueeze(1), cols] = drafts.to(token_pool.dtype)
 
     def verify_step(self, batch: Batch, sample_args: BatchSamplingArgs) -> SpecForwardOutput:
         engine = self.engine
@@ -115,6 +144,8 @@ class SpecRunner:
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         batch.features = self.feature_sink(batch)
         logits = engine.forward_logits(batch)[: bs * width]
+        if not self.drafts_here:
+            return self._verdict(bs, width)
         proposal, self._proposal = self._proposal, None
         if proposal.draft_support_probs is not None:
             out, emitted = reject_with_draft_probs(
@@ -128,6 +159,19 @@ class SpecRunner:
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
+        if self.pp is not None:
+            # queued behind the draft's work above, which needs nothing from the other ranks
+            copy_done.synchronize()
+            self.pp.send_tokens(host.flatten())
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+
+    def _verdict(self, bs: int, width: int) -> SpecForwardOutput:
+        """A non-last pipeline rank: the committed tokens and accepted counts the last rank decided."""
+        host = self._host[:bs]
+        host.copy_(self.pp.recv_tokens(bs * (width + 1)).view(bs, width + 1))
+        out = host[:, :width].to(self.device)  # synchronous: the next step rewrites the host buffer
+        copy_done = torch.cuda.Event()
+        copy_done.record(self.engine.stream)
         return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
 
     def release(self, req: Req) -> None:

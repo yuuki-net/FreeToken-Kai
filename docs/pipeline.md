@@ -21,8 +21,11 @@ What it does not buy you: it does not lower the host RAM requirement (the expert
 live in RAM, split between the ranks by layer), and it does not add compute.
 
 Models: Qwen3.8-Flash-Next (`qwen4_exp`), the Qwen3.5-MoE family (Qwen3.6-35B-A3B,
-Ornith-1.5-35B-A3B; `qwen3_5_moe`) and gpt-oss (`gpt_oss`). Others raise
-`NotImplementedError` at startup.
+Ornith-1.5-35B-A3B; `qwen3_5_moe`), gpt-oss (`gpt_oss`) and the dense Muse-Glimmer
+(`muse_glimmer`). Others raise `NotImplementedError` at startup. `--speculative-algorithm dflash`
+works under `--pp-size` on Muse-Glimmer: the draft model runs on the last rank, the layer outputs
+it reads travel with the residual stream, and the last rank sends the drafted tokens back before
+each verify step. The other draft methods still need one process.
 
 ## Upstream's `--tp-size` and `--pp-size`
 
@@ -146,6 +149,18 @@ ft serve --model /path/to/gpt-oss-120b --pp-size 2 --gpu 0,1 --pp-layers 26 \
   --moe-strategy hybrid --max-running-req 1 --memory-ratio 0.85 \
   --max-seq-len-override 65536 --kv-reserve-tokens 65536 --moe-cpu-threads 7
 ```
+
+Muse-Glimmer-1.5-30B (dense, 4-bit GGUF) with its DFlash 2 draft:
+
+```bash
+ft serve --model /path/to/Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf --pp-size 2 --gpu 0,1 --pp-layers 31 \
+  --speculative-algorithm dflash --spec-draft-model /path/to/dflash-Muse-Glimmer-1.5-30B-INT4-Q4_K.gguf \
+  --max-running-req 1 --memory-ratio 0.92 --max-seq-len-override 65536 --max-prefill-length 4096 \
+  --embed-weights host
+```
+
+The last rank carries the draft (1.9 GB) and the LM head on top of its layers, hence the 31 / 21
+split; `--embed-weights host` keeps the embedding tables (0.7 GB on each card) in RAM.
 
 - `--gpu` takes indices or UUIDs from `nvidia-smi -L`, in rank order.
 - `--pp-layers` sets the split points (N-1 numbers): `--pp-layers 26` gives rank 0 layers 0-25

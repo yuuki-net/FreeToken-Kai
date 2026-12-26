@@ -478,9 +478,9 @@ def test_mtp_cli_dispatches_by_the_declared_draft_method():
         MTPProposer.adjust_config(draft_less, lambda name, value: None)
 
 
-def test_dflash_keeps_the_windowed_refusal():
+def test_dflash_serves_a_windowed_target():
     from freetoken.spec.runner import SpecRunner
 
-    # dflash's own adjust_config demands a draft checkpoint before the window gate, so its
-    # refusal is pinned on the predicate engine.py:221 consults
-    assert SpecRunner.target_may_be_windowed(_config("swa", speculative_algorithm="dflash")) is False
+    # the draft keeps its own context and reads nothing of the target's KV (which targets have a draft is dispatch's answer)
+    config = _config("swa", speculative_algorithm="dflash")
+    assert SpecRunner.target_may_be_windowed(config) is True

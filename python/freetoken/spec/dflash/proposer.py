@@ -1,6 +1,9 @@
 """DFlashProposer: drafts one block of k tokens per step with a DFlash 2 draft over the target's tapped layer outputs.
 
 The draft's context rows live in a per-table-row K/V ring (positions ``p % R``) that the prefill and every verify extend from the target's features; on a hybrid target the same rows also go to a window on the GDN slots, so a prefix-cache hit restores them and the ring is rebuilt from the window.
+
+Kai: a target without GDN has no slots that the prefix cache restores, so there the window is keyed by table row and its contents are saved to host RAM by token prefix (:class:`~freetoken.spec.dflash.saved.SavedContexts`); a prefix hit no saved context matches drafts from an empty context and only loses acceptance.
+Under ``--pp-size`` the draft runs on the last rank and :class:`DFlashRelay` stands in for it on the others: the tapped outputs of their layers travel with the residual stream.
 """
 
 from __future__ import annotations
@@ -13,6 +16,7 @@ from freetoken.attention.linear import gdn_slot
 from freetoken.engine.sample import make_device_tensor
 from freetoken.kernel.triton.dflash import ring_attention_workspace
 from freetoken.models.gguf.reader import is_gguf_path
+from freetoken.spec.dflash.saved import SavedContexts
 from freetoken.spec.dflash.window import DFlashWindow
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import cached_load_hf_config, init_logger
@@ -80,7 +84,123 @@ def _draft_entry(config) -> tuple[str, str]:
     return module, name
 
 
-class DFlashProposer(Proposer):
+def _config_has_gdn(config) -> bool:
+    return config.model_config.linear_attention_group() is not None
+
+
+def _own_window(config) -> bool:
+    """The context window is keyed by table row and saved by token prefix: a target without GDN slots whose prefix cache can hit."""
+    return not _config_has_gdn(config) and config.cache_type != "naive"
+
+
+class DFlashTaps:
+    """The feature side of a DFlash draft, shared by the draft and by the pipeline ranks before it: which rows of the tapped layers a batch keeps, and which of them cross a rank boundary."""
+
+    def _init_taps(self, config, c: DFlashDraftConfig) -> None:
+        self.taps, self.hidden, self.block = c.target_layer_ids, c.hidden_size, self.k + 1
+        self.ring_len = DFlashWindow.length(c.window, self.block)
+        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.dtype = config.dtype
+        self._prefill_sink: DFlashPrefillSink | None = None
+        self.aux_buf = None
+        # with the window on GDN slots every tracked chunk end is a snapshot; elsewhere only the prompt's last rows are ever read
+        self._tail_only = not _config_has_gdn(config)
+        start, end = getattr(config, "pp_layer_range", None) or (0, config.model_config.num_layers)
+        # tap columns the earlier ranks filled, and those filled once this rank is done
+        self._cols_in = [j for j, layer in enumerate(self.taps) if layer < start]
+        self._cols_out = [j for j, layer in enumerate(self.taps) if layer < end]
+
+    def _make_aux(self, device: torch.device) -> torch.Tensor:
+        return torch.zeros(self.config.max_running_req * self.block, len(self.taps) * self.hidden, dtype=self.dtype, device=device)
+
+    @staticmethod
+    def aux_bytes(config, c: DFlashDraftConfig) -> int:
+        """The verify's feature buffer, and under --pp-size the block of a prompt's last rows that crosses the ranks."""
+        width = len(c.target_layer_ids) * c.hidden_size * config.dtype.itemsize
+        block = config.speculative_num_steps + 1
+        rows = config.max_running_req * block
+        if getattr(config, "is_pp", False):
+            rows += DFlashWindow.length(c.window, block)
+        return rows * width
+
+    def feature_sink(self, batch: Batch) -> DFlashPrefillSink | DFlashVerifySink:
+        if batch.phase == "verify":
+            return DFlashVerifySink(self.taps, self.aux_buf, self.hidden)
+        # a later block reads at most the ring's length of rows behind it
+        idx, spans, off = [], [], 0
+        for req in batch.reqs:
+            s, e = req.cached_len, req.device_len
+            m = min(e - s, self.ring_len)
+            if self._tail_only:
+                m = max(0, min(m, e - (req.prompt_len - self.ring_len)))
+            idx.extend(range(off + e - s - m, off + e - s))
+            spans.append((s, e, m))
+            off += e - s
+        aux = torch.empty(len(idx), len(self.taps) * self.hidden, dtype=self.dtype, device=self.device)
+        self._prefill_sink = DFlashPrefillSink(self.taps, make_device_tensor(idx, torch.int64, self.device), aux, self.hidden, spans)
+        return self._prefill_sink
+
+    def _features(self, batch: Batch) -> torch.Tensor:
+        """``[rows, taps, hidden]`` view of the batch's feature block, padding rows left out."""
+        aux = self.aux_buf[: batch.size * self.block] if batch.phase == "verify" else self._prefill_sink.aux
+        return aux.view(aux.shape[0], len(self.taps), self.hidden)
+
+    def outgoing_features(self, batch: Batch) -> torch.Tensor | None:
+        rows = self._features(batch)
+        if batch.phase != "verify":
+            self._prefill_sink = None
+        if not self._cols_out or not rows.shape[0]:
+            return None
+        return rows[:, self._cols_out].flatten(1)
+
+    def incoming_features(self, batch: Batch) -> tuple[int, int] | None:
+        rows = self._features(batch).shape[0]
+        return (rows, len(self._cols_in) * self.hidden) if self._cols_in and rows else None
+
+    def take_features(self, batch: Batch, features: torch.Tensor) -> None:
+        rows = self._features(batch)
+        rows[:, self._cols_in] = features.view(rows.shape[0], len(self._cols_in), self.hidden)
+
+
+class DFlashRelay(DFlashTaps, Proposer):
+    """Kai: the draft's stand-in on the pipeline ranks before the last; it holds the feature buffer of its layers and no draft."""
+
+    @classmethod
+    def budget(cls, config) -> tuple[int, int]:
+        return cls.aux_bytes(config, DFlashProposer._draft_config(config)), 0
+
+    def __init__(self, config, target_model) -> None:
+        super().__init__(config, target_model)
+        self._init_taps(config, DFlashProposer._draft_config(config))
+        logger.info(
+            f"speculative decoding: this pipeline rank hands on the outputs of target layers "
+            f"{[self.taps[j] for j in self._cols_out]}; the DFlash 2 draft runs on the last rank"
+        )
+
+    def attach(self, ctx: DraftContext) -> None:
+        super().attach(ctx)
+        self.aux_buf = self._make_aux(ctx.device)
+
+    def detach(self, *, keep_kv: bool) -> None:
+        self.aux_buf = None
+        super().detach(keep_kv=keep_kv)
+
+
+class DFlashProposer(DFlashTaps, Proposer):
+    @classmethod
+    def target_may_be_windowed(cls, config) -> bool:
+        # the draft's context lives in its own ring and window; it reads nothing of the target's KV
+        return True
+
+    @classmethod
+    def serves_pipeline(cls, config) -> bool:
+        # the GDN window's snapshots are per rank and have not been worked out across ranks
+        return not _config_has_gdn(config)
+
+    @classmethod
+    def relay_class(cls) -> type[Proposer]:
+        return DFlashRelay
+
     @classmethod
     def num_steps(cls, config) -> tuple[int, int]:
         # one forward drafts [bonus, mask x k], and the draft is trained on blocks of block_size
@@ -111,11 +231,6 @@ class DFlashProposer(Proposer):
                 f"{path} (hidden {draft.hidden_size}, vocab {draft.vocab_size}, mask token {draft.mask_token_id}) does not fit "
                 f"{arch} (hidden {target.hidden_size}, vocab {target.vocab_size})"
             )
-        if target.linear_attention_group() is None and config.cache_type != "naive":
-            raise ValueError(
-                "DFlash keeps its context window on the target's GDN slots, which a prefix-cache hit restores; "
-                f"{arch} has no linear-attention layers, so run it with --cache-type naive"
-            )
 
     @classmethod
     def _draft_config(cls, config) -> DFlashDraftConfig:
@@ -134,10 +249,12 @@ class DFlashProposer(Proposer):
         ring_len = DFlashWindow.length(c.window, block)
         kv = 2 * c.num_layers * rows * ring_len * c.num_kv_heads * c.head_dim * item
         scratch = sum(t.nbytes for t in ring_attention_workspace(rows, block, c.num_heads, c.num_kv_heads, c.head_dim, ring_len, torch.device("meta")))
-        aux = config.max_running_req * block * len(c.target_layer_ids) * c.hidden_size * item
+        aux = cls.aux_bytes(config, c)
+        # the window keyed by table row; the one on GDN slots is counted with the slots
+        window = rows * ring_len * c.hidden_size * item if _own_window(config) else 0
         # the rope table is sized by the page table at attach; max_seq_len bounds its width
         rope = config.max_seq_len * c.head_dim * 4
-        return kv + scratch + aux + rope, 0
+        return kv + scratch + aux + window + rope, 0
 
     @classmethod
     def slot_states(cls, config) -> tuple[SlotStateSpec, ...]:
@@ -151,17 +268,15 @@ class DFlashProposer(Proposer):
         from freetoken.models.register import _load_attr
 
         super().__init__(config, target_model)
-        self.device = torch.device("cuda", torch.cuda.current_device())
-        self.dtype = config.dtype
         module, name = _draft_entry(config)
         path = config.speculative_draft_model_path
         self.draft_config = c = self._draft_config(config)
+        self._init_taps(config, c)
         self.draft = _load_attr(module, name).load(c, target_model, path, self.device, self.dtype)
-        self.taps, self.hidden, self.block = c.target_layer_ids, c.hidden_size, self.k + 1
-        self.ring_len = DFlashWindow.length(c.window, self.block)
         self._seen: Dict[int, int] = {}  # table row -> uid of the request whose chunks its ring holds
-        self._prefill_sink: DFlashPrefillSink | None = None
-        self.dflash_ring = self.window = self.aux_buf = None
+        self.dflash_ring = self.window = None
+        self._saved = SavedContexts(c.window) if _own_window(config) else None
+        self._complete: Dict[int, int] = {}  # table row -> uid of the request whose whole prompt its window holds
         self._graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         self._inject_graphs: Dict[int, torch.cuda.CUDAGraph] = {}
         state = self.draft.state_dict()
@@ -173,7 +288,7 @@ class DFlashProposer(Proposer):
             tap = " through the next layer's attention mix"
         else:
             tap = " averaged over the residual streams"
-        logger.info_rank0(
+        logger.info(
             f"speculative decoding: DFlash 2 draft {path} resident ({size:.0f} MiB, {c.num_layers} layers, "
             f"{'causal' if c.causal else 'non-causal'} block attention, window {c.window}, block {self.block}, "
             f"top-{c.selector_top_k} selector, features of target layers {list(self.taps)}{tap})"
@@ -185,18 +300,32 @@ class DFlashProposer(Proposer):
         super().attach(ctx)
         mr = self.config.max_running_req
         self.dflash_ring = self.draft.make_dflash_ring(mr + 1, self.block, self.ring_len, ctx.page_table.shape[1], ctx.device)
-        self.window = DFlashWindow(ctx.slot_states, self.ring_len, self.hidden) if DFlashWindow.NAME in ctx.slot_states else None
-        self.aux_buf = torch.zeros(mr * self.block, len(self.taps) * self.hidden, dtype=self.dtype, device=ctx.device)
+        states = ctx.slot_states
+        if self._saved is not None:
+            states = {DFlashWindow.NAME: torch.zeros(mr + 1, self.ring_len, self.hidden, dtype=self.dtype, device=ctx.device)}
+        self.window = DFlashWindow(states, self.ring_len, self.hidden) if DFlashWindow.NAME in states else None
+        self.aux_buf = self._make_aux(ctx.device)
 
     def detach(self, *, keep_kv: bool) -> None:
         # the ring is keyed by table row and position, not by KV slot, and a rebuild finds no request running
         self._graphs, self._inject_graphs = {}, {}
         self.dflash_ring = self.window = self.aux_buf = None
         self._seen.clear()
+        self._complete.clear()
         super().detach(keep_kv=keep_kv)
 
     def release(self, req: Req) -> None:
         self._seen.pop(req.table_idx, None)
+        # an aborted prompt leaves a window with holes; it is not worth keeping
+        if self._complete.pop(req.table_idx, None) == req.uid:
+            self._save_context(req, min(req.cached_len, req.input_ids.numel()))
+
+    def _window_slot(self, req: Req) -> int:
+        return req.table_idx if self._saved is not None else gdn_slot(req)
+
+    def _save_context(self, req: Req, end: int) -> None:
+        with torch.cuda.stream(self.ctx.stream):
+            self._saved.save(req.input_ids[:end], self.window.tensor[req.table_idx])
 
     # ------------------------------------------------------------------ draft step
 
@@ -291,21 +420,6 @@ class DFlashProposer(Proposer):
 
     # ------------------------------------------------------------------ target features
 
-    def feature_sink(self, batch: Batch) -> DFlashPrefillSink | DFlashVerifySink:
-        if batch.phase == "verify":
-            return DFlashVerifySink(self.taps, self.aux_buf, self.hidden)
-        # a later block reads at most the ring's length of rows behind it
-        idx, spans, off = [], [], 0
-        for req in batch.reqs:
-            s, e = req.cached_len, req.device_len
-            m = min(e - s, self.ring_len)
-            idx.extend(range(off + e - s - m, off + e - s))
-            spans.append((s, e, m))
-            off += e - s
-        aux = torch.empty(len(idx), len(self.taps) * self.hidden, dtype=self.dtype, device=self.device)
-        self._prefill_sink = DFlashPrefillSink(self.taps, make_device_tensor(idx, torch.int64, self.device), aux, self.hidden, spans)
-        return self._prefill_sink
-
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Every verify row's context into the ring and the window; the rows past the accepted ones are overwritten by the next block before anything reads them."""
         padded, block = batch.padded_size, self.block
@@ -313,7 +427,7 @@ class DFlashProposer(Proposer):
         rows = batch.active_table_idx.repeat_interleave(block)
         slots = None
         if self.window is not None:
-            slots = make_device_tensor([gdn_slot(r) for r in batch.padded_reqs], torch.int64, self.device).repeat_interleave(block)
+            slots = make_device_tensor([self._window_slot(r) for r in batch.padded_reqs], torch.int64, self.device).repeat_interleave(block)
         graph = self._inject_graphs.get(padded)
         if graph is None:
             self._inject(self.aux_buf[:n], batch.positions[:n], rows, slots)
@@ -328,12 +442,12 @@ class DFlashProposer(Proposer):
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """The chunk's context rows into the ring and the window; a prefix hit's first chunk first rebuilds the ring from the restored window, and a tracked request's window is copied to its snapshot slot."""
         sink, self._prefill_sink = self._prefill_sink, None
-        if sink.got != sink.wanted_layers:
+        got = sink.got | {self.taps[j] for j in self._cols_in}
+        if got != sink.wanted_layers:
             raise RuntimeError(
-                f"the target handed the draft the outputs of layers {sorted(sink.got)}, not {sorted(sink.wanted_layers)}: "
+                f"the target handed the draft the outputs of layers {sorted(got)}, not {sorted(sink.wanted_layers)}: "
                 "its forward does not export every tapped layer to the feature sink"
             )
-        ctx = self.draft.context_rows(sink.aux)
         window, W = self.window, self.draft_config.window
         pos, rows, slots, restore = [], [], [], []
         for req, (s, e, m) in zip(batch.reqs, sink.spans):
@@ -341,10 +455,15 @@ class DFlashProposer(Proposer):
             self._seen[row] = req.uid
             # a first chunk past position 0 continues a restored snapshot; the prompt's own rows cover the first block's window only when at least W-1 of them follow
             if first and s > 0 and window is not None and req.prompt_len - s < W - 1:
-                restore.append((gdn_slot(req), max(0, s - W + 1), s, row))
+                if self._saved is not None:
+                    self._saved.load(req.input_ids[:s], window.tensor[row])
+                restore.append((self._window_slot(req), max(0, s - W + 1), s, row))
             pos.extend(range(e - m, e))
             rows.extend([row] * m)
-            slots.extend([gdn_slot(req)] * m)
+            slots.extend([self._window_slot(req)] * m)
+        if not pos:
+            return  # chunks that end before the rows any draft reads
+        ctx = self.draft.context_rows(sink.aux)
         if restore:
             # before this chunk's rows: with a long chunk they take the same ring slots
             self.draft.store_context(
@@ -358,6 +477,12 @@ class DFlashProposer(Proposer):
         if window is None:
             return
         window.write(ctx, positions, make_device_tensor(slots, torch.int64, self.device))
+        if self._saved is not None:
+            for req, (_, e, _) in zip(batch.reqs, sink.spans):
+                if e == req.prompt_len:
+                    self._complete[req.table_idx] = req.uid
+                    self._save_context(req, e)
+            return
         fla = batch.fla_metadata
         if fla is not None and fla.track_dst is not None:
             # the snapshot at the tracked boundary b holds [b-W, b): inside the live window [e-R, e), since e - b <= R - W

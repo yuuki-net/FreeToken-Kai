@@ -584,3 +584,33 @@ def test_model_state_dict_matches_loader_keys():
         assert type(proj.quant_method) is Nvfp4LinearMethod
     assert type(qmodel.lm_head.quant_method) is UnquantizedLinearMethod  # lm_head stays bf16
     del model, qmodel, torch
+
+
+@pytest.mark.parametrize("slabs", [1, 2])
+def test_mmproj_patch_embedding_keeps_both_temporal_slabs(monkeypatch, slabs):
+    """1.0's converter stores the two temporal slabs summed, 1.5's stores both: 1.5 loads as the HF weight, and an image,
+    whose frame fills both slabs, projects the same either way."""
+    import torch
+
+    from freetoken.models.gguf.mmproj import Mmproj
+    from freetoken.models.muse_glimmer import gguf as G
+
+    P, H, heads = 2, 8, 2
+    hf = torch.randn(H, 2 * 3 * P * P).bfloat16()  # [out, temporal * in * kh * kw]
+    first, second = (t.float().view(H, 3, P, P) for t in hf.chunk(2, dim=1))
+    tensors = {name: torch.randn(4) for name in G._TOP}
+    tensors |= {"v.patch_embd.weight": first if slabs == 2 else first + second}
+    if slabs == 2:
+        tensors["v.patch_embd.weight.1"] = second
+    for part in ("weight", "bias"):
+        tensors |= {f"v.blk.0.attn_{x}.{part}": torch.randn(H, H) if part == "weight" else torch.randn(H) for x in "qkv"}
+        tensors |= {f"v.blk.0.{x}.{part}": torch.randn(4) for x in G._BLOCK}
+    monkeypatch.setattr(G, "gguf_tensor_index", lambda _p: tensors)
+    monkeypatch.setattr(G, "load_gguf_metadata", lambda _p: {"clip.vision.attention.head_count": heads})
+    monkeypatch.setattr(G, "mmproj_tensor", lambda t: t)
+    loaded = dict(G.iter_mmproj_weights(Mmproj("x", "--mmproj", G._PROJECTORS[slabs - 1], "BF16")))
+    got = loaded["vision_tower.patch_embedder.patch_embedding.weight"]
+    if slabs == 2:
+        assert torch.equal(got, hf)
+    frame = torch.randn(3 * P * P)
+    torch.testing.assert_close(got.float() @ frame.repeat(2), hf.float() @ frame.repeat(2), rtol=1e-3, atol=1e-3)

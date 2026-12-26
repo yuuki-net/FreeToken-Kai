@@ -429,6 +429,9 @@ class ModelConfig:
     # --host-embedding: the input embedding table stays in pinned host memory (rows gathered by
     # the GPU in place over PCIe); models that support it build ``HostEmbedding``.
     embed_host: bool = False
+    # --speculative-algorithm dflash under --pp-size: the last rank keeps a copy of the
+    # embedding table, which the draft embeds its block with
+    draft_embed: bool = False
     # Per-token rows kept beside the sliding-window KV (see WindowStateSpec); requires an SWA group.
     window_states: Tuple[WindowStateSpec, ...] = ()
     # EngineConfig.swa_full_tokens_ratio when the caller leaves it unset; None -> 0.2.

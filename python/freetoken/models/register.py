@@ -450,6 +450,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_DENSE_PACKED,
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
+        spec_drafts=(_DFLASH2,),
         validate_parallel="freetoken.models.blocks:validate_gqa_parallel",
     ),
     # llama.cpp muse-glimmer GGUF: the same model classes with every tensor in its packed ggml type; a muse-glimmer mmproj adds the vision tower (images only)
@@ -461,6 +462,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_DENSE_PACKED,
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
+        spec_drafts=(_DFLASH2,),
     ),
     "MistralForCausalLM": ModelSpec(
         "freetoken.models.mistral",

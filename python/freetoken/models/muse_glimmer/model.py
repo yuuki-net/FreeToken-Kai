@@ -18,6 +18,7 @@ from freetoken.layers import (
     silu_and_mul,
 )
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
+from freetoken.models.pipeline import RemoteLayer, layer_window, received_hidden
 from freetoken.utils import nvtx_annotate
 
 from .attention import MuseGlimmerAttention
@@ -101,12 +102,22 @@ class _NormedEmbedding:
 
 
 class MuseGlimmerModel(BaseOP):
+    """The decoder stack, or under the pipeline engine (``--pp-size``) this rank's slice of it:
+    the embedding on the first rank, the final norm on the last (see ``models/pipeline.py``).
+    ``config.draft_embed`` gives the last rank the embedding too, for a DFlash draft to embed with."""
+
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
-        self.embed_tokens = VocabParallelEmbedding(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            quant_config=config.quant,
-            prefix=f"{prefix}.embed_tokens",
+        win = layer_window(config)
+        self._window = win
+        self.embed_tokens = (
+            VocabParallelEmbedding(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                quant_config=config.quant,
+                prefix=f"{prefix}.embed_tokens",
+            )
+            if win.first or (win.last and (config.draft_embed or config.tie_word_embeddings))
+            else None
         )
         # NormedEmbedding: a weightless RMSNorm on top of the embeddings. Kept separate
         # from the embedding matrix (the reference cannot fold it either -- the DFlash
@@ -114,41 +125,80 @@ class MuseGlimmerModel(BaseOP):
         self.embed_norm = GemmaRMSNorm(
             config.hidden_size, eps=config.rms_norm_eps, with_scale=False
         )
-        self._normed_embedding = _NormedEmbedding(self.embed_tokens, self.embed_norm)
+        self._normed_embedding = _NormedEmbedding(self.embed_tokens, self.embed_norm) if win.first else None
         self.layers = OPList(
             [
                 MuseGlimmerDecoderLayer(config, layer_id, prefix=f"{prefix}.layers.{layer_id}")
+                if win.owns(layer_id)
+                else RemoteLayer()
                 for layer_id in range(config.num_layers)
             ]
         )
         # Final norm scales by the raw checkpoint weight (plain RMSNorm, not the
         # centered (1+w) form the decoder norms use).
-        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps) if win.last else None
+        self._local_ids = win.local_ids
 
-    def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
-        x = embed_input_ids(self._normed_embedding, input_ids, get_global_ctx().batch)
-        for layer in self.layers.op_list:
-            x = layer.forward(x)
+    @property
+    def pp_first(self) -> bool:
+        return self._window.first
+
+    @property
+    def pp_last(self) -> bool:
+        return self._window.last
+
+    def forward(self, input_ids: torch.Tensor, hidden_in: torch.Tensor | None = None) -> torch.Tensor:
+        """``hidden_in`` is the residual stream ``[T, hidden]`` received from the previous
+        pipeline rank (required on non-first ranks); a non-last rank returns the stream it hands
+        on instead of the normed head input."""
+        batch = get_global_ctx().batch
+        if self._window.first:
+            x = embed_input_ids(self._normed_embedding, input_ids, batch)
+        else:
+            assert hidden_in is not None, "non-first pipeline rank needs the received residual stream"
+            x = hidden_in
+        features = getattr(batch, "features", None)
+        wanted = features.wanted_layers if features is not None else ()
+        layers = self.layers.op_list
+        for i in self._local_ids:
+            x = layers[i].forward(x)
+            if i in wanted:
+                features.layer_output(i, x)
+        if not self._window.last:
+            return x  # the residual stream for the next pipeline rank
         return self.norm.forward(x)
 
 
 class MuseGlimmerForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
         self.model = MuseGlimmerModel(config)
-        self.lm_head = ParallelLMHead(
-            num_embeddings=config.vocab_size,
-            embedding_dim=config.hidden_size,
-            tie_word_embeddings=config.tie_word_embeddings,
-            tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
-            quant_config=config.quant,
-            prefix="lm_head",
+        # the residual stream crossing a pipeline boundary is [T, hidden] in the model dtype
+        self.pp_hidden_width = config.hidden_size
+        self._pp_hidden_dtype = torch.get_default_dtype()
+        self.lm_head = (
+            ParallelLMHead(
+                num_embeddings=config.vocab_size,
+                embedding_dim=config.hidden_size,
+                tie_word_embeddings=config.tie_word_embeddings,
+                tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
+                quant_config=config.quant,
+                prefix="lm_head",
+            )
+            if self.model.pp_last
+            else None
         )
         self._output_multiplier = config.output_multiplier
         self._final_logit_softcapping = config.final_logit_softcapping
         super().__init__()
 
     def forward(self) -> torch.Tensor:
-        output = self.model.forward(get_global_ctx().batch.input_ids)
+        input_ids = get_global_ctx().batch.input_ids
+        hidden_in = None
+        if not self.model.pp_first:
+            hidden_in = received_hidden(input_ids, self.pp_hidden_width, self._pp_hidden_dtype)
+        output = self.model.forward(input_ids, hidden_in)
+        if not self.model.pp_last:
+            return output  # the residual stream for the next pipeline rank
         logits = self.lm_head.forward(output)
         # Gemma-style logit post-processing, with a pre-scale: T * tanh(logits * mult / T).
         if self._output_multiplier is not None:
@@ -160,6 +210,9 @@ class MuseGlimmerForCausalLM(BaseLLMModel):
 
 
 class MuseGlimmerForConditionalGeneration(MuseGlimmerForCausalLM):
+    # 3.4 GiB of bf16 blocks in 1.5: loaded to host RAM when the tower streams them (--mm-encoder-weights host)
+    encoder_block_prefix = "vision_tower.layers."
+
     def __init__(self, config: ModelConfig):
         super().__init__(config)
         if config.is_multimodal:
