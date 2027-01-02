@@ -106,6 +106,15 @@
       </div>
       <p class="hint" style="margin-top:4px" data-i18n="dash_profiles_hint"></p>
       <div id="profiles"></div>
+      <div id="schedule" hidden style="margin-top:14px;padding-top:14px;border-top:1px solid var(--line2)">
+        <div style="display:flex;align-items:center;gap:8px">
+          <h2 style="margin:0" data-i18n="sch_title"></h2><span class="grow"></span>
+          <button id="btn-schedule-add" data-i18n="sch_add"></button>
+        </div>
+        <p class="hint" style="margin-top:4px" data-i18n="sch_hint"></p>
+        <p class="small warn-text" id="schedule-clock" hidden></p>
+        <div id="schedules"></div>
+      </div>
     </div>
     <div class="card">
       <div style="display:flex;align-items:center;gap:8px"><h2 style="margin:0" data-i18n="dash_log"></h2><span class="grow"></span><label class="small muted"><input type="checkbox" id="log-follow" checked> <span data-i18n="dash_log_follow"></span></label></div>
@@ -121,6 +130,7 @@
 <script src="breakdown.js"></script>
 <script src="demo.js"></script>
 <script src="profile-editor.js"></script>
+<script src="schedule.js"></script>
 <script src="dashboard.js"></script>
 </body>
 </html>

@@ -61,6 +61,15 @@ class ProfileBody(BaseModel):
     args: list[str] = []
 
 
+class ScheduleBody(BaseModel):
+    action: str  # "start" (a profile) or "stop"
+    time: str  # HH:MM, this host's clock
+    profile: str | None = None
+    days: list[int] = []  # Monday 0 .. Sunday 6; empty: once, on `date`
+    date: str | None = None
+    enabled: bool = True
+
+
 class TuneBody(BaseModel):
     model: str
     trials: bool = True
@@ -179,6 +188,7 @@ def build_app(
     wall_now: Callable[[], float] | None = None,
     shutdown_hook: Callable[[], None] | None = None,
     profiles=None,
+    schedules=None,
     console: bool = False,
     console_cache_dir: str | None = None,
     serve_python: str | None = None,
@@ -702,28 +712,98 @@ def build_app(
                     raise HTTPException(status_code=400, detail=str(exc))
 
             @app.delete("/profiles/{name}", dependencies=auth)
-            async def profiles_delete(name: str):
+            async def profiles_delete(name: str, renamedTo: str | None = None):
+                # renamedTo: the editor saves a renamed profile under its new name, then deletes the
+                # old one; scheduled starts move along
                 if not await run(lifecycle_pool, profiles.delete, name):
                     raise HTTPException(status_code=404, detail="no such profile")
+                if renamedTo and schedules is not None:
+                    await run(lifecycle_pool, schedules.rename_profile, name, renamedTo)
                 return {"deleted": name}
 
             @app.post("/profiles/{name}/start", dependencies=auth)
             async def profiles_start(name: str, body: StopBody | None = None):
                 """Start a profile, replacing what runs (``/engine/switch`` with the profile's own
                 model, port and flags), and remember that the server was started from it."""
-                found = next((p for p in await run(lifecycle_pool, profiles.list) if p.get("name") == name), None)
-                if found is None:
-                    raise HTTPException(status_code=404, detail="no such profile")
-                port = resolve_port(found.get("port"))
-                model = resolve_model_arg(found["model"])
-                args = list(found.get("args") or [])
                 try:
-                    out = await run(lifecycle_pool, manager.switch, model, port, args, bool(body and body.force))
+                    return await run(lifecycle_pool, launch_profile, name, bool(body and body.force))
                 except (AccountingPrepareError, AccountingOutboxError) as exc:
                     return accounting_error(exc)
+
+            def profile_config(name: str) -> tuple[str, int, list[str]]:
+                found = next((p for p in profiles.list() if p.get("name") == name), None)
+                if found is None:
+                    raise HTTPException(status_code=404, detail="no such profile")
+                return resolve_model_arg(found["model"]), resolve_port(found.get("port")), list(found.get("args") or [])
+
+            def launch_profile(name: str, force: bool) -> dict:  # on the lifecycle pool
+                model, port, args = profile_config(name)
+                out = manager.switch(model, port, args, force)
                 app.state.started_profile = {"name": name, "model": model, "port": port, "args": args}
                 return out
 
+        def _register_schedules(profile_config, launch_profile) -> None:
+            from .schedule import Scheduler
+
+            def act(entry: dict) -> tuple[str, str | None]:  # on the lifecycle pool
+                # nobody watches a scheduled action, so it leaves alone what a person would be asked about
+                if tune.state == "running":
+                    return "busy", None
+                starting = entry["action"] == "start"
+                st = manager.status()
+                port = default_serve_port
+                if starting:
+                    model, port, args = profile_config(entry["profile"])
+                    if st.get("running") and (st.get("model"), st.get("port"), list(manager.serve_args())) == (model, port, args):
+                        return "already", None  # a restart would only cut off its requests
+                if not st.get("running"):
+                    # a server this manager did not start: it cannot be stopped from here, and it holds the GPU
+                    # (asked afresh: the cached answer may be the server the entry before this one stopped)
+                    if any(probe.fresh_stats(p).get("reachable") for p in {port, default_serve_port}):
+                        return "external", None
+                    if not starting:
+                        return "not_running", None
+                go = functools.partial(launch_profile, entry["profile"]) if starting else functools.partial(manager.stop, None)
+                try:
+                    go(False)
+                except AccountingPrepareError:
+                    # the engine does not answer (hung, or still loading): there is no one to press again
+                    go(True)
+                return ("started" if starting else "stopped"), None
+
+            app.state.scheduler = Scheduler(
+                schedules, lambda entry: lifecycle_pool.submit(act, entry).result(),
+                emit=lambda text: ring.append(f"[ft-daemon] {text}", kind="event", ts=wall_now()),
+            )
+
+            async def put(entry_id: str | None, body: ScheduleBody):
+                try:
+                    return await run(console_pool, functools.partial(schedules.put, entry_id, **body.model_dump()))
+                except ValueError as exc:
+                    raise HTTPException(status_code=400, detail=str(exc))
+                except KeyError:
+                    raise HTTPException(status_code=404, detail="no such schedule")
+
+            @app.get("/schedules", dependencies=auth)
+            async def schedules_list():
+                return await run(console_pool, schedules.view)
+
+            @app.post("/schedules", dependencies=auth)
+            async def schedules_add(body: ScheduleBody):
+                return await put(None, body)
+
+            @app.put("/schedules/{entry_id}", dependencies=auth)
+            async def schedules_put(entry_id: str, body: ScheduleBody):
+                return await put(entry_id, body)
+
+            @app.delete("/schedules/{entry_id}", dependencies=auth)
+            async def schedules_delete(entry_id: str):
+                if not await run(console_pool, schedules.delete, entry_id):
+                    raise HTTPException(status_code=404, detail="no such schedule")
+                return {"deleted": entry_id}
+
+        if profiles is not None and schedules is not None:
+            _register_schedules(profile_config, launch_profile)
 
     if console:
         from freetoken.webui import register_webui

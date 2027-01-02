@@ -13,7 +13,7 @@ install on the machine you look from.
 | Port | 1900 | 1901 |
 | State directory | `~/.freetoken/daemon` | `~/.freetoken/mgr` |
 | Web console at `/ui/` | no | yes |
-| Launch profiles, recommended settings, suggestions | no | yes |
+| Launch profiles, recommended settings, suggestions, timed start and stop | no | yes |
 | Start, stop, switch, logs | yes | yes |
 | From another PC | `--token` guards every route | anyone may look, operating needs the token |
 
@@ -102,6 +102,26 @@ A profile is a model, a port and the flags for `ft serve`, kept in `~/.freetoken
   give the expert cache more room.
 - A profile row shows start for a stopped profile, and stop and restart for the running one. A
   profile edited after its server started is marked, and restarting applies the edit.
+
+## Start and stop by the clock
+
+Under the launch profiles, **Add a time** starts a profile or stops the server at a given time: on
+chosen days of the week, or once. The entries are kept in `~/.freetoken/mgr/schedules.json`, and
+`ft mgr` acts on them itself, so no browser has to stay open.
+
+- Times follow the clock of the PC `ft mgr` runs on. The console says so when that clock and the
+  browser's differ by more than three minutes.
+- `ft mgr` has to be running and the PC awake; it does not wake the PC. A time passed by less than
+  10 minutes is still acted on, an older one is skipped and shown as such: a stop meant for 02:00
+  does not hit whoever uses the server at 09:00.
+- A start replaces a server that runs other settings, and leaves one alone that already runs the
+  profile's. A stop does not wait for requests in progress, like the stop button. An engine that
+  does not answer is stopped anyway.
+- Nothing is done while a benchmark runs, or while a server started outside `ft mgr` does.
+- Each entry shows its next time and how the last one went. "Started" means the process was
+  started; whether the model loaded is on the dashboard and in the log.
+- Renaming a profile in the editor takes its entries along. A one-time entry switches itself off
+  once its time has come, and switching it on again sets it for the next time the clock shows it.
 
 ## Benchmark
 

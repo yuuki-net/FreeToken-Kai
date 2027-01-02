@@ -363,13 +363,13 @@
       }
       else if (b.dataset.act === "del") {
         if (!await FT.ask(t("dash_confirm_delete", { name: p.name }), { title: t("dash_delete"), ok: t("dash_delete"), danger: true })) return;
-        FT.raw(`/profiles/${encodeURIComponent(p.name)}`, { method: "DELETE" }).then(loadProfiles, (e) => FT.notice(e.body?.detail || e.body?.error || e.message, t("dash_delete")));
+        FT.raw(`/profiles/${encodeURIComponent(p.name)}`, { method: "DELETE" }).then(() => { loadProfiles(); FTSchedule.load(); }, (e) => FT.notice(e.body?.detail || e.body?.error || e.message, t("dash_delete")));
       }
     };
   }
 
   function editProfile(p) {
-    FTProfileEditor.open(p, { onSaved: loadProfiles });
+    FTProfileEditor.open(p, { onSaved: () => { loadProfiles(); FTSchedule.load(); } });
   }
 
   // The pane keeps the last LOG_KEEP lines. The first connection asks the manager for that many
@@ -418,6 +418,7 @@
     await loadConfig();
     $("#btn-save-profile").textContent = t(engineConfig?.model ? "dash_profile_save_current" : "dash_profile_add");
     loadProfiles();
+    FTSchedule.init();
     followLogs();
   }
 

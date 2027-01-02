@@ -122,6 +122,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft daemon", console:
     from .pidfile import AlreadyRunning, ServeStateStore, SingleInstance
     from .profiles import ProfileStore
     from .proxy import ServeProbe, api_key_in_args
+    from .schedule import ScheduleStore
     from .serve_manager import ServeManager
     from .tailer import LogTailer
     from freetoken.webui.auth import load_or_create_token
@@ -211,6 +212,7 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft daemon", console:
         started_wall=time.time(),
         shutdown_hook=shutdown_hook,
         profiles=ProfileStore(os.path.join(state_dir, "profiles.json")) if console else None,
+        schedules=ScheduleStore(os.path.join(state_dir, "schedules.json")) if console else None,
         console=console,
         console_cache_dir=os.path.join(state_dir, "console"),
         serve_python=args.serve_python,
@@ -244,12 +246,17 @@ def main(argv: Sequence[str] | None = None, *, prog: str = "ft daemon", console:
                 f" — web console: http://{args.host}:{args.port}/ui/" if console else "")
     if console:
         logger.info("other PCs may watch; operating from them needs the token shown in the console on this PC")
+    scheduler = getattr(app.state, "scheduler", None)
+    if scheduler is not None:
+        scheduler.start()
     try:
         server.run()
     except KeyboardInterrupt:
         # uvicorn has already shut down cleanly on Ctrl+C and re-raises the signal: exit quietly
         pass
     finally:
+        if scheduler is not None:
+            scheduler.stop()
         stop_reaper.set()
         lifecycle_pool.shutdown(wait=False)
         proxy_pool.shutdown(wait=False)

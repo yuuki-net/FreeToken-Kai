@@ -469,7 +469,7 @@ const FTProfileEditor = (() => {
       try {
         await FT.raw(`/profiles/${encodeURIComponent(name)}`, { method: "PUT", json: { model, port: portS ? +portS : null, args: toArgs(rows) } });
         // renamed: the old one goes only after the new one is stored, so a refused save loses nothing
-        if (profile.name && profile.name !== name && !profile._new) await FT.raw(`/profiles/${encodeURIComponent(profile.name)}`, { method: "DELETE" });
+        if (profile.name && profile.name !== name && !profile._new) await FT.raw(`/profiles/${encodeURIComponent(profile.name)}?renamedTo=${encodeURIComponent(name)}`, { method: "DELETE" });
         d.close(); onSaved?.();
       } catch (e) { err.textContent = e.body?.detail || e.message; }
     };

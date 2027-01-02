@@ -41,7 +41,7 @@ button, .btn { white-space: nowrap; font: inherit; font-size: 13px; color: var(-
 button:hover { background: var(--tile); } button:disabled { opacity: .5; cursor: default; }
 button.primary { background: var(--accent); color: var(--card); border-color: var(--accent); }
 button.danger { color: var(--bad); }
-input[type=text], input[type=password], select { font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line2); border-radius: 6px; padding: 4px 8px; }
+input[type=text], input[type=password], input[type=time], input[type=date], select { font: inherit; font-size: 13px; color: var(--fg); background: var(--card); border: 1px solid var(--line2); border-radius: 6px; padding: 4px 8px; }
 .grid { display: grid; gap: 12px; }
 .g4 { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); }
 .g2 { grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr)); }
